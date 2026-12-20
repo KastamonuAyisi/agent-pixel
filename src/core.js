@@ -360,7 +360,9 @@ export class AgentPixelStore {
       if (!isPlainObject(item)) continue;
       const id = safeId(item.id);
       if (!id) continue;
-      const startedAt = nonNegative(item.time?.created, 0) || nowMs();
+      // Sessions without a `time` carry no timestamp; don't fabricate a growing
+      // `nowMs()` every hydration (which would re-dirty the store on each poll).
+      const startedAt = nonNegative(item.time?.created, 0);
       const updatedAt = nonNegative(item.time?.updated, 0) || startedAt;
       const tokens = isPlainObject(item.tokens) ? item.tokens : {};
       const input = nonNegative(tokens.input, 0);
