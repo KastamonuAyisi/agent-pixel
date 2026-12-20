@@ -34,16 +34,9 @@ No build step, no framework, no Python, no dependencies. Just Node.js ≥ 18.
 ## Try the demo (no OpenCode needed)
 
 ```bash
-# clone and run — or use the npx shortcut below
 git clone https://github.com/KastamonuAyisi/agent-pixel.git
 cd agent-pixel
 node bin/agent-pixel.mjs demo
-```
-
-or without cloning:
-
-```bash
-npx -y github:KastamonuAyisi/agent-pixel demo
 ```
 
 Then open <http://127.0.0.1:8790>. The demo runs a scripted crew so you can explore the cards, customization drawer and live feed. Nothing is written to disk in demo mode.
@@ -61,6 +54,16 @@ agent-pixel --help
 ## Use with OpenCode (plugin)
 
 Requirements: [OpenCode](https://opencode.ai) v2.x (tested with **2.6.6**) and Node.js ≥ 18 (OpenCode already ships a Node runtime). The plugin is not published on npm yet — install it straight from GitHub.
+
+### Option A — one command (recommended)
+
+```bash
+opencode plugin add github:KastamonuAyisi/agent-pixel
+```
+
+OpenCode fetches the plugin from GitHub into its plugin cache and adds it to `~/.config/opencode/opencode.json`. Restart OpenCode (or run `opencode reload`) and look for the log line `[agent-pixel] panel ready at http://127.0.0.1:8790`, then open <http://127.0.0.1:8790>. Verified end-to-end with OpenCode 2.6.6.
+
+### Option B — clone locally and reference the folder
 
 1. **Clone the repository somewhere permanent**, for example:
 
@@ -81,8 +84,6 @@ Requirements: [OpenCode](https://opencode.ai) v2.x (tested with **2.6.6**) and N
    ```
 
    On macOS/Linux use `"/home/you/agent-pixel"` (or a relative path such as `"./plugins/agent-pixel"`).
-
-   > Alternative: `opencode plugin add github:KastamonuAyisi/agent-pixel` may work in newer OpenCode builds that support Git plugin specifiers. If it doesn't, use the folder-path entry above — it is the tested method.
 
 3. **Restart OpenCode** (or run `opencode reload`). You should see the plugin log something like:
 
@@ -165,8 +166,8 @@ node --check src/core.js   # quick syntax check
 
 **Agent Pixel**, OpenCode ajanlarını canlı bir pixel-art panosuna dönüştürür: her oturum ve alt ajan bir karakter olur; araç çağrıları, token ve maliyet, izin bekleyen oturumlar, sistem yükü ve olay akışı tek ekranda görünür. Arayüz tarayıcı diline göre otomatik Türkçe/İngilizce açılır.
 
-- **Demoyu dene:** `node bin/agent-pixel.mjs demo` (veya `npx -y github:KastamonuAyisi/agent-pixel demo`) → <http://127.0.0.1:8790>
-- **OpenCode eklentisi olarak kur:** Bu depoyu bir klasöre klonla ve `~/.config/opencode/opencode.json` içindeki `plugins` dizisine klasör yolunu ekle (örn. `"C:/Users/sen/agent-pixel"`). OpenCode'u yeniden başlat; günlükte `[agent-pixel] panel ready at http://127.0.0.1:8790` satırını görünce tarayıcıda aç.
+- **Demoyu dene:** Depoyu klonla, `node bin/agent-pixel.mjs demo` çalıştır → <http://127.0.0.1:8790>
+- **OpenCode eklentisi olarak kur:** `opencode plugin add github:KastamonuAyisi/agent-pixel` komutunu çalıştır (ya da depoyu klonlayıp `~/.config/opencode/opencode.json` içindeki `plugins` dizisine klasör yolunu ekle, örn. `"C:/Users/sen/agent-pixel"`). OpenCode'u yeniden başlat; günlükte `[agent-pixel] panel ready at http://127.0.0.1:8790` satırını görünce tarayıcıda aç.
 - **Karakterleri özelleştir:** Kartlardaki ✎ düğmesiyle görünen adı, pixel stilini, paleti ve renkleri değiştir. Seçimler tarayıcıda oturum bazında saklanır.
 - **Telefona ekle:** PWA desteği vardır; Chrome/Edge'de "Uygulamayı yükle", Safari'de "Ana Ekrana Ekle".
 - **Gizlilik:** Pano varsayılan olarak yalnızca `127.0.0.1` adresini dinler; prompt, yanıt ve araç çıktısı saklanmaz. Yalnızca oturum üst verileri, araç adları, kısa araç özetleri, token ve maliyet `~/.agent-pixel/state.json` dosyasına yazılır.
