@@ -5,3 +5,6 @@ Thumbs.db
 .env
 *.tmp
 dist/
+.agent-pixel/
+state.json
+coverage/

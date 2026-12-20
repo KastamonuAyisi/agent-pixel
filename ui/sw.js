@@ -1,5 +1,5 @@
 /* Agent Pixel service worker — app shell cached, live data always from network. */
-const CACHE = "agent-pixel-v1";
+const CACHE = "agent-pixel-0.2.0";
 const STATIC = [
   "/",
   "/manifest.webmanifest",
@@ -33,8 +33,8 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Live state and health checks always go to the network and are never cached.
-  if (url.pathname === "/api/state" || url.pathname === "/api/health") return;
+  // Live API calls always go to the network and are never cached.
+  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return;
 
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(

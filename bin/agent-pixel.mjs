@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Agent Pixel standalone CLI: run the panel with demo data or view the last
-// snapshot OpenCode's plugin saved.
+// Agent Pixel standalone CLI: run the panel with demo data, inspect the last
+// snapshot OpenCode's plugin saved, or open the running panel in a browser.
 
 import { spawn } from "node:child_process";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AgentPixelStore, VERSION } from "../src/core.js";
@@ -18,21 +19,49 @@ Usage:
   agent-pixel demo [options]      Start with a scripted demo crew
   agent-pixel open [options]      Open the running panel in your browser
   agent-pixel version             Print version
+  agent-pixel help                Show this help
 
 Options:
-  --port <n>       Port to listen on (default 8790, tries next ports if busy)
-  --host <addr>    Bind address (default 127.0.0.1)
-  --demo           Use the scripted demo crew instead of the saved snapshot
-  --no-persist     Do not read/write ~/.agent-pixel/state.json
-  --no-open        Do not open the browser automatically
-  -h, --help       Show this help
+  -p, --port <n>        Port to listen on (default 8790, tries next 10 ports if busy; 0 = any free port)
+      --host <addr>     Bind address (default 127.0.0.1)
+      --state-dir <dir> Where state.json lives (default ~/.agent-pixel)
+      --demo            Use the scripted demo crew instead of the saved snapshot
+      --no-persist      Do not read/write state.json
+      --no-open         Do not open the browser automatically
+      --open            Open the browser automatically (default when interactive)
+  -h, --help            Show this help
+  -v, --version         Print version
 
-Environment:
-  AGENT_PIXEL_PORT, AGENT_PIXEL_HOST, AGENT_PIXEL_STATE_DIR, AGENT_PIXEL_PERSIST=0
+Environment (CLI flags win over environment variables):
+  AGENT_PIXEL_PORT, AGENT_PIXEL_HOST, AGENT_PIXEL_STATE_DIR, AGENT_PIXEL_PERSIST=0,
+  AGENT_PIXEL_NO_OPEN=1, AGENT_PIXEL_ALLOWED_HOSTS=host1,host2
+
+Examples:
+  agent-pixel demo
+  agent-pixel --port 9000 --no-open
+  agent-pixel open
 `.trim();
 
+function parsePort(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n >= 65536) return null;
+  return Math.floor(n);
+}
+
 function parseArgs(argv) {
-  const args = { cmd: "start", port: 8790, host: "127.0.0.1", demo: false, persist: true, open: true };
+  const args = {
+    cmd: "start",
+    port: 8790,
+    portExplicit: false,
+    host: "127.0.0.1",
+    hostExplicit: false,
+    stateDir: "",
+    demo: false,
+    persist: true,
+    open: true,
+    error: "",
+  };
   const rest = [...argv];
   if (rest[0] && !rest[0].startsWith("-")) {
     args.cmd = rest.shift();
@@ -40,13 +69,41 @@ function parseArgs(argv) {
   while (rest.length) {
     const a = rest.shift();
     if (a === "--port" || a === "-p") {
-      const n = Number(rest.shift());
-      if (Number.isFinite(n) && n > 0 && n < 65536) args.port = Math.floor(n);
-    } else if (a.startsWith("--port=")) {
-      const n = Number(a.slice(7));
-      if (Number.isFinite(n) && n > 0 && n < 65536) args.port = Math.floor(n);
+      const n = parsePort(rest.shift());
+      if (n === null) args.error = "Invalid value for --port (expected 0-65535).";
+      else {
+        args.port = n;
+        args.portExplicit = true;
+      }
+    } else if (a.startsWith("--port=") || a.startsWith("-p=")) {
+      const n = parsePort(a.slice(a.indexOf("=") + 1));
+      if (n === null) args.error = "Invalid value for --port (expected 0-65535).";
+      else {
+        args.port = n;
+        args.portExplicit = true;
+      }
     } else if (a === "--host") {
-      args.host = rest.shift() || args.host;
+      const v = rest.shift();
+      if (!v || v.startsWith("-")) args.error = "Missing value for --host.";
+      else {
+        args.host = v;
+        args.hostExplicit = true;
+      }
+    } else if (a.startsWith("--host=")) {
+      const v = a.slice(7);
+      if (!v) args.error = "Missing value for --host.";
+      else {
+        args.host = v;
+        args.hostExplicit = true;
+      }
+    } else if (a === "--state-dir") {
+      const v = rest.shift();
+      if (!v || v.startsWith("-")) args.error = "Missing value for --state-dir.";
+      else args.stateDir = v;
+    } else if (a.startsWith("--state-dir=")) {
+      const v = a.slice(12);
+      if (!v) args.error = "Missing value for --state-dir.";
+      else args.stateDir = v;
     } else if (a === "--demo") {
       args.demo = true;
     } else if (a === "--no-persist") {
@@ -59,6 +116,11 @@ function parseArgs(argv) {
       args.cmd = "help";
     } else if (a === "--version" || a === "-v") {
       args.cmd = "version";
+    } else if (a === "--") {
+      // ignore the rest
+      break;
+    } else {
+      args.error = `Unknown option: ${a}`;
     }
   }
   if (args.cmd === "demo") {
@@ -90,9 +152,58 @@ function openBrowser(url) {
   }
 }
 
+function urlFor(host, port) {
+  const h = String(host || "127.0.0.1");
+  return `http://${h.includes(":") && !h.startsWith("[") ? `[${h}]` : h}:${port}`;
+}
+
+function probePanel(host, port, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    let req;
+    try {
+      req = http.get(
+        { host, port, path: "/api/health", timeout: timeoutMs, headers: { Accept: "application/json" } },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            if (body.length < 4096) body += chunk;
+          });
+          res.on("end", () => {
+            try {
+              const data = JSON.parse(body);
+              done(res.statusCode === 200 && data && data.ok === true ? data : null);
+            } catch {
+              done(null);
+            }
+          });
+        }
+      );
+    } catch {
+      done(null);
+      return;
+    }
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => done(null));
+    req.on("close", () => setTimeout(() => done(null), 20).unref?.());
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  if (args.error) {
+    console.error(`agent-pixel: ${args.error}\n`);
+    console.log(HELP);
+    process.exitCode = 2;
+    return;
+  }
   if (args.cmd === "help") {
     console.log(HELP);
     return;
@@ -101,12 +212,34 @@ async function main() {
     console.log(VERSION);
     return;
   }
+
+  const envPort = parsePort(process.env.AGENT_PIXEL_PORT);
+  const envHost = process.env.AGENT_PIXEL_HOST || "";
+  const port = args.portExplicit ? args.port : envPort !== null ? envPort : args.port;
+  const host = args.hostExplicit ? args.host : envHost || args.host;
+  const displayHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
+
   if (args.cmd === "open") {
-    const url = `http://${args.host === "0.0.0.0" ? "127.0.0.1" : args.host}:${args.port}`;
+    const startPort = port === 0 ? 8790 : port;
+    let found = null;
+    for (let i = 0; i <= 10 && !found; i++) {
+      const candidate = startPort + i;
+      if (candidate > 65535) break;
+      const info = await probePanel(displayHost, candidate);
+      if (info) found = { port: candidate, info };
+    }
+    if (!found) {
+      console.error(`No running Agent Pixel panel found on ${displayHost}:${startPort}-${Math.min(65535, startPort + 10)}.`);
+      console.error("Start one with `agent-pixel` (or `agent-pixel demo`) and try again.");
+      process.exitCode = 1;
+      return;
+    }
+    const url = urlFor(displayHost, found.port);
     console.log(`Opening ${url}`);
-    openBrowser(url);
+    if (!process.env.AGENT_PIXEL_NO_OPEN) openBrowser(url);
     return;
   }
+
   if (args.cmd !== "start") {
     console.error(`Unknown command: ${args.cmd}\n`);
     console.log(HELP);
@@ -114,11 +247,7 @@ async function main() {
     return;
   }
 
-  const envPort = Number(process.env.AGENT_PIXEL_PORT);
-  const envHost = process.env.AGENT_PIXEL_HOST;
-  const port = Number.isFinite(envPort) && envPort > 0 ? Math.floor(envPort) : args.port;
-  const host = envHost || args.host;
-  const stateDir = process.env.AGENT_PIXEL_STATE_DIR || path.join(os.homedir(), ".agent-pixel");
+  const stateDir = args.stateDir || process.env.AGENT_PIXEL_STATE_DIR || path.join(os.homedir(), ".agent-pixel");
 
   let store;
   let stopDemo = null;
@@ -136,8 +265,7 @@ async function main() {
 
   const panel = await startPanel({ host, port, uiDir: UI_DIR, store });
 
-  const displayHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const url = `http://${displayHost}:${panel.port}`;
+  const url = urlFor(displayHost, panel.port);
   console.log(`\n  AGENT PIXEL ${VERSION}${args.demo ? " · DEMO" : ""}\n  ${url}\n`);
   if (!args.demo) {
     const snap = store.snapshot();
@@ -157,7 +285,7 @@ async function main() {
     shuttingDown = true;
     if (stopDemo) stopDemo();
     try {
-      store.flush();
+      store.close();
     } catch {
       // ignore
     }

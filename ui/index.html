@@ -228,7 +228,11 @@
   .c-btnler .kur{flex:1;min-width:120px}
   .baglanti-btn{align-self:center;background:none;border:0;color:#7f8dbb;font-size:11px;text-decoration:underline;cursor:pointer;padding:4px}
   .baglanti-btn:hover{color:#fecaca}
+  button:focus-visible,input:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
 
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
+  }
   @media (max-width:1040px){
     .kartlar{grid-template-columns:repeat(2,minmax(0,1fr))}
     .izgara{grid-template-columns:1fr}
@@ -309,7 +313,7 @@
 </div>
 
 <div id="karartma" class="karartma gizli"></div>
-<aside id="cekmece" class="cekmece" aria-hidden="true" aria-label="Character customization">
+<aside id="cekmece" class="cekmece" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="cBaslik">
   <div class="cekmece-ust">
     <b id="cBaslik">CHARACTER</b>
     <span class="sid" id="cSid"></span>
@@ -320,15 +324,15 @@
     <label for="cAd" id="cAdEtiket">DISPLAY NAME</label>
     <input type="text" id="cAd" maxlength="24" autocomplete="off" spellcheck="false">
   </div>
-  <div class="c-alan">
+  <div class="c-alan" role="group" aria-labelledby="cStilEtiket">
     <label id="cStilEtiket">SPRITE STYLE</label>
     <div id="cStiller" class="cip-liste"></div>
   </div>
-  <div class="c-alan">
+  <div class="c-alan" role="group" aria-labelledby="cPaletEtiket">
     <label id="cPaletEtiket">PALETTE</label>
     <div id="cPaletler" class="cip-liste"></div>
   </div>
-  <div class="c-alan c-renkler">
+  <div class="c-alan c-renkler" role="group" aria-labelledby="cRenkEtiket">
     <label id="cRenkEtiket">COLORS</label>
     <div class="renk-grid">
       <label class="renk"><input type="color" id="cH" aria-label="Hair / helmet"><span id="rH">Hair</span></label>
@@ -362,11 +366,11 @@ const T = TR ? {
   reconnectAgo:"bağlantı koptu · son veri {n} sn önce",
   demoBadge:"DEMO", demoStrip:"DEMO MODU — bu ekrandaki ajanlar örnek veridir. Gerçek oturumlar için OpenCode'u agent-pixel eklentisiyle başlatın.",
   emptyTitle:"Henüz ajan yok", emptyBody:"OpenCode'da bir sohbet başlatın; oturumunuz, alt ajanlarınız ve araç çağrılarınız burada pixel karakterlere dönüşsün.",
-  emptyHint:"Panoyu denemek için: {k}agent-pixel demo{k}",
+  emptyHint:"Panoyu denemek için: {open}agent-pixel demo{close}",
   sessions:"OTURUMLAR", system:"SİSTEM", tools:"ARAÇLAR", feed:"CANLI AKIŞ",
   sessionsCount:"{n} oturum · {a} alt ajan",
   cWorking:"ÇALIŞAN", cWaiting:"İZİN BEKLEYEN", cError:"HATA", cIdle:"BEKLEYEN",
-  tokens:"token", cost:"maliyet", toolCount:"araç", subagent:"ALT AJAN", mainAgent:"ANA AJAN",
+  tokens:"token", cost:"maliyet", toolCount:"araç", subagent:"ALT AJAN", mainAgent:"ANA AJAN", pixelChar:"pixel karakter",
   noTools:"Henüz araç çağrısı yok.", noEvents:"Henüz olay yok.",
   fAll:"TÜMÜ", fTools:"ARAÇLAR", fDone:"BİTENLER", fErrors:"HATALAR", fPerm:"İZİNLER",
   feedCount:"{n} olay", host:"makine", uptime:"açık", port:"port", node:"Node", opencode:"OpenCode",
@@ -397,11 +401,11 @@ const T = TR ? {
   reconnectAgo:"connection lost · last data {n}s ago",
   demoBadge:"DEMO", demoStrip:"DEMO MODE — these agents are sample data. Start OpenCode with the agent-pixel plugin for your real sessions.",
   emptyTitle:"No agents yet", emptyBody:"Start a chat in OpenCode; your sessions, subagents and tool calls will show up here as pixel characters.",
-  emptyHint:"To try the panel: {k}agent-pixel demo{k}",
+  emptyHint:"To try the panel: {open}agent-pixel demo{close}",
   sessions:"SESSIONS", system:"SYSTEM", tools:"TOOLS", feed:"LIVE FEED",
   sessionsCount:"{n} sessions · {a} subagents",
   cWorking:"WORKING", cWaiting:"NEEDS INPUT", cError:"ERRORS", cIdle:"IDLE",
-  tokens:"tokens", cost:"cost", toolCount:"tools", subagent:"SUBAGENT", mainAgent:"MAIN AGENT",
+  tokens:"tokens", cost:"cost", toolCount:"tools", subagent:"SUBAGENT", mainAgent:"MAIN AGENT", pixelChar:"pixel character",
   noTools:"No tool calls yet.", noEvents:"No events yet.",
   fAll:"ALL", fTools:"TOOLS", fDone:"DONE", fErrors:"ERRORS", fPerm:"PERMISSIONS",
   feedCount:"{n} events", host:"host", uptime:"uptime", port:"port", node:"Node", opencode:"OpenCode",
@@ -592,16 +596,42 @@ let seciliFiltre = "all";
 let sonOlayId = null;
 let ilkYukleme = true;
 let custom = loadCustom();
-let drawer = { open:false, sid:null, draft:null, msg:"", msgOk:true };
+let drawer = { open:false, sid:null, draft:null, msg:"", msgOk:true, opener:null };
 
 function esc(s){
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
+const COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+const COLOR_KEYS = ["H","h","A","B","S","Y","C"];
+const UNSAFE_KEYS = { "__proto__":1, "constructor":1, "prototype":1 };
+function cleanEntry(raw){
+  if(!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if(typeof raw.sprite === "string" && SPRITES[raw.sprite]) out.sprite = raw.sprite;
+  if(typeof raw.paletteId === "string" && PALETTES[raw.paletteId]) out.paletteId = raw.paletteId;
+  if(typeof raw.name === "string"){ const nm = raw.name.trim().slice(0,24); if(nm) out.name = nm; }
+  if(raw.colors && typeof raw.colors === "object" && !Array.isArray(raw.colors)){
+    const colors = {};
+    for(const k of COLOR_KEYS){
+      const v = raw.colors[k];
+      if(typeof v === "string" && COLOR_RE.test(v)) colors[k] = v.toLowerCase();
+    }
+    if(Object.keys(colors).length) out.colors = colors;
+  }
+  return Object.keys(out).length ? out : null;
+}
 function loadCustom(){
+  const out = Object.create(null);
   try{
     const raw = JSON.parse(localStorage.getItem(CUSTOM_KEY) || "{}");
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  }catch(e){ return {}; }
+    if(!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    for(const sid of Object.keys(raw)){
+      if(!sid || sid.length > 120 || UNSAFE_KEYS[sid]) continue;
+      const entry = cleanEntry(raw[sid]);
+      if(entry) out[sid] = entry;
+    }
+  }catch(e){}
+  return out;
 }
 function saveCustom(){
   try{ localStorage.setItem(CUSTOM_KEY, JSON.stringify(custom)); }catch(e){}
@@ -622,7 +652,7 @@ function autoLook(s){
 }
 function lookFor(s){
   const auto = autoLook(s);
-  const c = custom[s.id] || {};
+  const c = (custom && Object.prototype.hasOwnProperty.call(custom, s.id) ? custom[s.id] : null) || {};
   const paletteId = c.paletteId && PALETTES[c.paletteId] ? c.paletteId : auto.palette;
   const colors = Object.assign({}, PALETTES[auto.palette], PALETTES[paletteId], c.colors || {});
   colors.K = "#0b1026"; colors.E = "#0b1026";
@@ -786,7 +816,7 @@ function renderCards(){
     bos.classList.remove("gizli");
     document.getElementById("bosBaslik").textContent = T.emptyTitle;
     document.getElementById("bosYazi").textContent = T.emptyBody;
-    document.getElementById("bosIpucu").innerHTML = fmt(T.emptyHint, {k:"<code>", "}":"</code>"});
+    document.getElementById("bosIpucu").innerHTML = fmt(T.emptyHint, {open:"<code>", close:"</code>"});
     bosState = { sprite:"cat", pal:Object.assign({K:"#0b1026", E:"#0b1026"}, PALETTES.violet), state:"idle" };
     return;
   }
@@ -820,7 +850,7 @@ function renderCards(){
           <span class="etiket">${esc(stLabel)}</span>
           <span class="btext">${esc(bubble)}${state==="working" ? '<span class="noktalar"></span>' : ""}</span>
         </div>
-        <div class="sprite-wrap"><canvas class="sprite ${esc(state)}" width="16" height="16" data-sprite="${esc(s.id)}" role="img" aria-label="${esc(name)} pixel character"></canvas></div>
+        <div class="sprite-wrap"><canvas class="sprite ${esc(state)}" width="16" height="16" data-sprite="${esc(s.id)}" role="img" aria-label="${esc(name)} ${esc(T.pixelChar)}"></canvas></div>
         <div class="platform"></div>
       </div>
       <div class="gorev-ad" title="${esc(s.title)}">${esc(s.title || "—")}</div>
@@ -912,14 +942,14 @@ function renderTools(){
   el.innerHTML = tools.map(x => `<div class="arac">
       <span class="ad" title="${esc(x.name)}">${esc(x.name)}</span>
       <div class="bar"><i style="width:${Math.round((x.count / max) * 100)}%;--bc:#38bdf8"></i></div>
-      <span class="sayi">${x.count}</span>
+      <span class="sayi">${esc(x.count)}</span>
     </div>`).join("");
 }
 
 function renderFilters(){
   const opts = [["all",T.fAll],["tool",T.fTools],["done",T.fDone],["error",T.fErrors],["permission",T.fPerm]];
   const el = document.getElementById("filtreler");
-  el.innerHTML = opts.map(([k, label]) => `<button class="filtre ${seciliFiltre===k?"secili":""}" data-f="${k}" type="button">${esc(label)}</button>`).join("");
+  el.innerHTML = opts.map(([k, label]) => `<button class="filtre ${seciliFiltre===k?"secili":""}" data-f="${k}" type="button" aria-pressed="${seciliFiltre===k}">${esc(label)}</button>`).join("");
 }
 
 function renderFeed(){
@@ -992,6 +1022,8 @@ function yenileDongusu(){
   yenileTimer = null;
   if(document.hidden) return;
   yenile().finally(() => {
+    clearTimeout(yenileTimer);
+    yenileTimer = null;
     if(!document.hidden) yenileTimer = setTimeout(yenileDongusu, 1500);
   });
 }
@@ -1010,11 +1042,13 @@ function openDrawer(sid){
   if(!s) return;
   const look = lookFor(s);
   const colors = {H:look.colors.H, h:look.colors.h, A:look.colors.A, B:look.colors.B, S:look.colors.S, Y:look.colors.Y, C:look.colors.C};
+  const entry = custom && Object.prototype.hasOwnProperty.call(custom, sid) ? custom[sid] : null;
   drawer = {
     open:true,
     sid,
-    draft:{ name: look.name, sprite: look.sprite, paletteId: custom[sid]?.paletteId || (look.custom ? null : look.autoPalette), colors },
-    msg:"", msgOk:true
+    draft:{ name: look.name, sprite: look.sprite, paletteId: entry?.paletteId || (look.custom ? null : look.autoPalette), colors },
+    msg:"", msgOk:true,
+    opener: document.activeElement && document.activeElement.focus ? document.activeElement : null
   };
   drawerPreviewState = s.state || "idle";
   const d = drawer.draft;
@@ -1027,12 +1061,18 @@ function openDrawer(sid){
   document.getElementById("cekmece").classList.add("acik");
   document.getElementById("cekmece").setAttribute("aria-hidden", "false");
   document.getElementById("karartma").classList.remove("gizli");
+  try{ document.getElementById("cKapat").focus({preventScroll:true}); }catch(e){}
 }
 function closeDrawer(){
+  const opener = drawer.opener;
   drawer.open = false;
+  drawer.opener = null;
   document.getElementById("cekmece").classList.remove("acik");
   document.getElementById("cekmece").setAttribute("aria-hidden", "true");
   document.getElementById("karartma").classList.add("gizli");
+  if(opener && opener.isConnected){
+    try{ opener.focus({preventScroll:true}); }catch(e){}
+  }
 }
 function renderDrawerTexts(){
   const t = (id, val) => { document.getElementById(id).textContent = val; };
@@ -1055,10 +1095,8 @@ function renderDrawerTexts(){
 function setColorInputs(c){
   for(const k of ["H","h","A","B","S"]){
     const el = document.getElementById("c" + k);
-    if(el) el.value = c[k] || "#888888";
+    if(el) el.value = COLOR_RE.test(c[k] || "") ? c[k] : "#888888";
   }
-  const yEl = document.getElementById("cY");
-  if(yEl) yEl.value = c.Y || "#facc15";
 }
 function renderDrawerChips(){
   const d = drawer.draft;
@@ -1121,7 +1159,7 @@ document.getElementById("cKaydet").addEventListener("click", () => {
   if(d.paletteId) entry.paletteId = d.paletteId;
   const nm = (d.name || "").trim().slice(0, 24);
   if(nm) entry.name = nm;
-  custom[drawer.sid] = entry;
+  Object.defineProperty(custom, drawer.sid, { value: entry, writable: true, enumerable: true, configurable: true });
   saveCustom();
   drawer.msg = T.saved; drawer.msgOk = true;
   renderDrawerTexts();
@@ -1141,14 +1179,24 @@ document.getElementById("cOto").addEventListener("click", () => {
   }
 });
 document.getElementById("cTumuSifirla").addEventListener("click", () => {
-  custom = {};
+  custom = Object.create(null);
   saveCustom();
   closeDrawer();
   if(durum) render();
 });
 document.getElementById("cKapat").addEventListener("click", closeDrawer);
 document.getElementById("karartma").addEventListener("click", closeDrawer);
-document.addEventListener("keydown", (e) => { if(e.key === "Escape" && drawer.open) closeDrawer(); });
+document.addEventListener("keydown", (e) => {
+  if(!drawer.open) return;
+  if(e.key === "Escape"){ closeDrawer(); return; }
+  if(e.key !== "Tab") return;
+  const root = document.getElementById("cekmece");
+  const items = root.querySelectorAll('button, input, [tabindex]:not([tabindex="-1"])');
+  if(!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+  else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+});
 
 document.addEventListener("click", (e) => {
   const edit = e.target.closest("[data-edit]");

@@ -28,6 +28,7 @@ export const EVENT_TYPES = [
   "session.step.started",
   "session.step.ended",
   "session.usage.updated",
+  "session.tool.input.started",
   "session.tool.called",
   "session.tool.success",
   "session.tool.failed",
@@ -37,9 +38,12 @@ export const EVENT_TYPES = [
   "session.deleted",
 ];
 
-function envInt(name, fallback) {
-  const raw = Number(process.env[name]);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
+function envInt(name, fallback, min = 1, max = 10000) {
+  const text = process.env[name];
+  if (text === undefined || String(text).trim() === "") return fallback;
+  const raw = Number(text);
+  if (!Number.isFinite(raw) || raw < min) return fallback;
+  return Math.min(max, Math.floor(raw));
 }
 
 function safeCall(fn) {
@@ -48,6 +52,19 @@ function safeCall(fn) {
   } catch {
     return undefined;
   }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", done);
+      resolve();
+    }
+    signal?.addEventListener?.("abort", done, { once: true });
+  });
 }
 
 const AgentPixelPlugin = {
@@ -101,7 +118,7 @@ const AgentPixelPlugin = {
     try {
       panel = await startPanel({
         host: process.env.AGENT_PIXEL_HOST || "127.0.0.1",
-        port: envInt("AGENT_PIXEL_PORT", 8790),
+        port: envInt("AGENT_PIXEL_PORT", 8790, 0),
         uiDir: UI_DIR,
         store,
         log: (msg) => log(msg),
@@ -113,40 +130,62 @@ const AgentPixelPlugin = {
     const controller = new AbortController();
     let closed = false;
     let hydrating = false;
+    const disposables = [];
 
-    // 1) Live OpenCode event stream.
+    // 1) Live OpenCode event stream (reconnects with backoff if the stream ends).
     if (ctx?.event?.subscribe) {
       (async () => {
-        try {
-          const stream = ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal });
-          for await (const ev of stream) {
+        let failure = 0;
+        while (!closed) {
+          try {
+            const stream = ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal });
+            let received = false;
+            for await (const ev of stream) {
+              if (closed) break;
+              received = true;
+              failure = 0;
+              try {
+                store.applyEvent(ev);
+              } catch {
+                // a malformed event must never stop the stream
+              }
+            }
             if (closed) break;
-            store.applyEvent(ev);
+            if (!received && failure === 0) failure = 1;
+          } catch (e) {
+            if (closed || e?.name === "AbortError") break;
+            failure = Math.min(failure + 1, 5);
+            log(`event stream stopped: ${e?.message || e}`);
           }
-        } catch (e) {
-          if (!closed && e?.name !== "AbortError") log(`event stream stopped: ${e?.message || e}`);
+          await sleep(Math.min(30000, 500 * 2 ** failure), controller.signal);
         }
       })();
     } else {
       log("event stream unavailable (ctx.event.subscribe missing); using session polling + tool hooks");
     }
 
-    // 2) Tool hooks give us tool names and inputs (the event stream does not).
+    // 2) Tool hooks give us tool names and inputs (the event stream does not carry them).
+    //    If hooks cannot be registered, the store falls back to session.tool.* events.
     try {
-      await ctx?.tool?.hook?.("execute.before", (e) => {
+      const before = await ctx?.tool?.hook?.("execute.before", (e) => {
         try {
           store.recordToolBefore(e);
         } catch {
           // never break a tool call because of the panel
         }
       });
-      await ctx?.tool?.hook?.("execute.after", (e) => {
+      const after = await ctx?.tool?.hook?.("execute.after", (e) => {
         try {
           store.recordToolAfter(e);
         } catch {
           // never break a tool call because of the panel
         }
       });
+      for (const d of [before, after]) {
+        if (d && typeof d.dispose === "function") disposables.push(d);
+      }
+      if (before || after) store.meta.toolHooks = true;
+      else if (ctx?.tool?.hook) log("tool hooks returned no handle; falling back to tool events");
     } catch (e) {
       log(`tool hooks unavailable: ${e?.message || e}`);
     }
@@ -179,13 +218,20 @@ const AgentPixelPlugin = {
       if (closed) return;
       closed = true;
       clearInterval(hydrateTimer);
+      for (const d of disposables.splice(0)) {
+        try {
+          await d.dispose();
+        } catch {
+          // ignore
+        }
+      }
       try {
         controller.abort();
       } catch {
         // ignore
       }
       try {
-        store.flush();
+        store.close();
       } catch {
         // ignore
       }

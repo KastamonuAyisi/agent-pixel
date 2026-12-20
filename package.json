@@ -1,6 +1,6 @@
 {
   "name": "opencode-agent-pixel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pixel-art dashboard that watches your OpenCode agents live: sessions, subagents, tool calls, tokens and cost as customizable retro characters.",
   "type": "module",
   "license": "MIT",
@@ -29,6 +29,7 @@
     "start": "node bin/agent-pixel.mjs",
     "demo": "node bin/agent-pixel.mjs demo",
     "test": "node --test",
+    "check": "node --check src/core.js && node --check src/index.js && node --check src/server.js && node --check src/demo.js && node --check bin/agent-pixel.mjs",
     "icons": "python scripts/gen-icons.py"
   },
   "bin": {
@@ -38,8 +39,13 @@
     "src",
     "ui",
     "bin",
+    "docs",
+    "scripts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=18"

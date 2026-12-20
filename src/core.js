@@ -3,15 +3,20 @@
 // privacy-friendly snapshot (titles, tool names, token counts; no prompts/outputs).
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 const MAX_SESSIONS = 40;
 const MAX_EVENTS = 140;
 const MAX_DETAIL = 96;
+const MAX_ID = 120;
 
 const ACTIVE = new Set(["working", "waiting"]);
+const STATES = ["working", "waiting", "error", "idle"];
+const OUTCOMES = ["succeeded", "failed", "interrupted"];
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ORDER = { working: 0, waiting: 1, error: 2, idle: 3 };
 
 function nowMs() {
@@ -43,47 +48,112 @@ export function formatModel(model) {
   return id || provider;
 }
 
+// Only safe, structural fields are kept as an event hint. Prompts, file
+// contents and arbitrary payload strings are intentionally never persisted.
+const SUMMARY_KEYS = [
+  "command",
+  "cmd",
+  "filePath",
+  "file_path",
+  "path",
+  "pattern",
+  "url",
+  "name",
+];
+
 export function summarizeInput(input) {
-  if (!input || typeof input !== "object") return "";
-  const keys = [
-    "command",
-    "cmd",
-    "filePath",
-    "file_path",
-    "path",
-    "pattern",
-    "query",
-    "url",
-    "description",
-    "prompt",
-    "name",
-  ];
-  for (const key of keys) {
+  if (!isPlainObject(input)) return "";
+  for (const key of SUMMARY_KEYS) {
     const val = input[key];
-    if (typeof val === "string" && val.trim()) return short(val, 72);
-  }
-  for (const val of Object.values(input)) {
     if (typeof val === "string" && val.trim()) return short(val, 72);
   }
   return "";
 }
 
-function tokenTotal(tokens) {
-  if (!tokens || typeof tokens !== "object") return 0;
-  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  return num(tokens.input) + num(tokens.output);
+function isPlainObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function finiteNumber(value, fallback = 0) {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function nonNegative(value, fallback = 0) {
+  const n = finiteNumber(value, fallback);
+  return Number.isFinite(n) ? Math.max(0, n) : fallback;
+}
+
+/** Normalise an id coming from state files, events or hooks. Returns "" when unusable. */
+function safeId(value) {
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  const id = String(value).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!id || id.length > MAX_ID || UNSAFE_KEYS.has(id)) return "";
+  return id;
+}
+
+function sanitizeEvent(raw, now, maxEvents, fallbackId = 0) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    id: Math.floor(nonNegative(raw.id, fallbackId)),
+    ts: nonNegative(raw.ts, now) || now,
+    kind: short(raw.kind, 24) || "info",
+    op: short(raw.op, 24),
+    sessionID: safeId(raw.sessionID),
+    agent: short(raw.agent, 48),
+    detail: short(raw.detail, MAX_DETAIL),
+  };
+}
+
+function sanitizeLoadedSession(id, raw, now) {
+  if (!isPlainObject(raw)) return null;
+  const s = {
+    id,
+    title: short(raw.title, 120),
+    parentID: safeId(raw.parentID) || null,
+    agent: short(raw.agent, 48),
+    model: short(raw.model, 80),
+    directory: short(raw.directory, 240),
+    state: STATES.includes(raw.state) ? raw.state : "idle",
+    outcome: OUTCOMES.includes(raw.outcome) ? raw.outcome : "",
+    startedAt: nonNegative(raw.startedAt, now) || now,
+    updatedAt: nonNegative(raw.updatedAt, now) || now,
+    busySince: nonNegative(raw.busySince, 0) || null,
+    endedAt: nonNegative(raw.endedAt, 0) || null,
+    currentTool: short(raw.currentTool, 32),
+    currentToolStartedAt: nonNegative(raw.currentToolStartedAt, 0) || null,
+    lastTool: short(raw.lastTool, 32),
+    lastError: short(raw.lastError, 120),
+    pendingPermission: "",
+    toolCount: Math.floor(nonNegative(raw.toolCount, 0)),
+    errors: Math.floor(nonNegative(raw.errors, 0)),
+    tokensInput: nonNegative(raw.tokensInput, 0),
+    tokensOutput: nonNegative(raw.tokensOutput, 0),
+    cost: nonNegative(raw.cost, 0),
+  };
+  // Nothing is live across a plugin restart: stale working/waiting states become idle.
+  if (ACTIVE.has(s.state)) {
+    s.state = "idle";
+    s.currentTool = "";
+    s.currentToolStartedAt = null;
+    s.busySince = null;
+    s.endedAt = s.endedAt || s.updatedAt;
+  }
+  return s;
 }
 
 export class AgentPixelStore {
-  constructor({ stateDir, maxSessions = MAX_SESSIONS, maxEvents = MAX_EVENTS, persist = true }) {
-    this.stateDir = stateDir || path.join(process.env.HOME || process.cwd(), ".agent-pixel");
+  constructor({ stateDir, maxSessions = MAX_SESSIONS, maxEvents = MAX_EVENTS, persist = true } = {}) {
+    this.stateDir = stateDir || path.join(os.homedir(), ".agent-pixel");
     this.stateFile = path.join(this.stateDir, "state.json");
-    this.maxSessions = maxSessions;
-    this.maxEvents = maxEvents;
+    this.maxSessions = Math.min(10000, Math.max(1, Math.floor(nonNegative(maxSessions, MAX_SESSIONS)) || MAX_SESSIONS));
+    this.maxEvents = Math.min(10000, Math.max(1, Math.floor(nonNegative(maxEvents, MAX_EVENTS)) || MAX_EVENTS));
     this.persist = persist;
     this.meta = {};
     this._saveTimer = null;
     this._dirty = false;
+    this._closed = false;
+    this._toolNames = new Map();
     this.state = this._empty();
     if (persist) this.load();
   }
@@ -93,9 +163,9 @@ export class AgentPixelStore {
       version: VERSION,
       createdAt: nowMs(),
       updatedAt: nowMs(),
-      sessions: {},
+      sessions: Object.create(null),
       events: [],
-      tools: {},
+      tools: Object.create(null),
       stats: { tools: 0, errors: 0, permissions: 0, eventSeq: 0 },
     };
   }
@@ -104,26 +174,40 @@ export class AgentPixelStore {
     try {
       if (!fs.existsSync(this.stateFile)) return;
       const raw = JSON.parse(fs.readFileSync(this.stateFile, "utf8"));
-      if (!raw || typeof raw !== "object") return;
+      if (!isPlainObject(raw)) return;
+      const now = nowMs();
       const s = this._empty();
-      s.createdAt = Number(raw.createdAt) || s.createdAt;
-      s.updatedAt = Number(raw.updatedAt) || s.updatedAt;
-      s.tools = raw.tools && typeof raw.tools === "object" ? raw.tools : {};
-      s.stats = { ...s.stats, ...(raw.stats && typeof raw.stats === "object" ? raw.stats : {}) };
-      s.events = Array.isArray(raw.events) ? raw.events.filter((e) => e && typeof e === "object") : [];
-      const sessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : {};
-      for (const [id, item] of Object.entries(sessions)) {
-        if (!item || typeof item !== "object") continue;
-        // Nothing is live across a plugin restart: stale working states become idle.
-        if (ACTIVE.has(item.state)) {
-          item.state = "idle";
-          item.currentTool = "";
-          item.busySince = null;
+      s.createdAt = nonNegative(raw.createdAt, s.createdAt) || s.createdAt;
+      s.updatedAt = nonNegative(raw.updatedAt, s.updatedAt) || s.updatedAt;
+      if (isPlainObject(raw.tools)) {
+        for (const [name, count] of Object.entries(raw.tools)) {
+          const key = short(name, 32);
+          const n = Math.floor(nonNegative(count, 0));
+          if (!key || UNSAFE_KEYS.has(key) || n < 1) continue;
+          s.tools[key] = n;
         }
-        item.pendingPermission = "";
-        sessions[id] = item;
       }
-      s.sessions = sessions;
+      const stats = isPlainObject(raw.stats) ? raw.stats : {};
+      s.stats = {
+        tools: Math.floor(nonNegative(stats.tools, 0)),
+        errors: Math.floor(nonNegative(stats.errors, 0)),
+        permissions: Math.floor(nonNegative(stats.permissions, 0)),
+        eventSeq: Math.floor(nonNegative(stats.eventSeq, 0)),
+      };
+      if (Array.isArray(raw.events)) {
+        s.events = raw.events
+          .slice(0, this.maxEvents)
+          .map((e) => sanitizeEvent(e, now, this.maxEvents))
+          .filter(Boolean);
+      }
+      if (isPlainObject(raw.sessions)) {
+        for (const [id, item] of Object.entries(raw.sessions)) {
+          const key = safeId(id);
+          if (!key) continue;
+          const clean = sanitizeLoadedSession(key, item, now);
+          if (clean) s.sessions[key] = clean;
+        }
+      }
       this.state = s;
     } catch {
       // Corrupt or unreadable state must never stop the plugin.
@@ -131,6 +215,7 @@ export class AgentPixelStore {
   }
 
   _markDirty() {
+    if (this._closed) return;
     this._dirty = true;
     this.state.updatedAt = nowMs();
     if (!this.persist) return;
@@ -143,7 +228,7 @@ export class AgentPixelStore {
   }
 
   saveNow() {
-    if (!this.persist || !this._dirty) return;
+    if (this._closed || !this.persist || !this._dirty) return;
     this._dirty = false;
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
@@ -160,30 +245,44 @@ export class AgentPixelStore {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
+    if (this._closed) return;
     this._dirty = true;
     this.saveNow();
   }
 
+  close() {
+    this.flush();
+    this._closed = true;
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+  }
+
   _session(id) {
-    return this.state.sessions[id] || null;
+    const key = safeId(id);
+    if (!key) return null;
+    return this.state.sessions[key] || null;
   }
 
   ensureSession(id, patch = {}) {
-    if (!id) return null;
-    let s = this.state.sessions[id];
+    const key = safeId(id);
+    if (!key) return null;
+    const p = isPlainObject(patch) ? patch : {};
+    let s = this.state.sessions[key];
     const now = nowMs();
     if (!s) {
       s = {
-        id,
+        id: key,
         title: "",
-        parentID: patch.parentID || null,
+        parentID: safeId(p.parentID) || null,
         agent: "",
         model: "",
         directory: "",
         state: "idle",
         outcome: "",
-        startedAt: patch.startedAt || now,
-        updatedAt: patch.updatedAt || now,
+        startedAt: nonNegative(p.startedAt, now) || now,
+        updatedAt: nonNegative(p.updatedAt, now) || now,
         busySince: null,
         endedAt: null,
         currentTool: "",
@@ -197,113 +296,142 @@ export class AgentPixelStore {
         tokensOutput: 0,
         cost: 0,
       };
-      this.state.sessions[id] = s;
+      this.state.sessions[key] = s;
       this._markDirty();
     }
-    if (patch.parentID !== undefined && !s.parentID) s.parentID = patch.parentID || null;
-    if (patch.title && !s.title) s.title = short(patch.title, 120);
-    if (patch.agent && !s.agent) s.agent = String(patch.agent);
-    if (patch.model && !s.model) s.model = formatModel(patch.model);
-    if (patch.directory && !s.directory) s.directory = String(patch.directory);
-    if (patch.startedAt && !s.startedAt) s.startedAt = Number(patch.startedAt) || now;
+    if (p.parentID !== undefined && !s.parentID) s.parentID = safeId(p.parentID) || null;
+    if (p.title && !s.title) s.title = short(p.title, 120);
+    if (p.agent && !s.agent) s.agent = short(p.agent, 48);
+    if (p.model && !s.model) {
+      s.model = typeof p.model === "string" ? short(p.model, 80) : formatModel(p.model);
+    }
+    if (p.directory && !s.directory) s.directory = short(p.directory, 240);
+    if (p.startedAt && !s.startedAt) s.startedAt = nonNegative(p.startedAt, now) || now;
     return s;
   }
 
   pushEvent(kind, sessionID, agent, op, detail, extra = {}) {
     this.state.stats.eventSeq = (this.state.stats.eventSeq || 0) + 1;
-    const ev = {
-      id: this.state.stats.eventSeq,
-      ts: nowMs(),
-      kind,
-      op: op || "",
-      sessionID: sessionID || "",
-      agent: agent || "",
-      detail: short(detail, MAX_DETAIL),
-      ...(extra && typeof extra === "object" ? extra : {}),
-    };
-    this.state.events.unshift(ev);
+    const cleaned = sanitizeEvent(
+      {
+        ...(isPlainObject(extra) ? extra : {}),
+        id: this.state.stats.eventSeq,
+        ts: nowMs(),
+        kind,
+        op: op || "",
+        sessionID: safeId(sessionID),
+        agent: agent || "",
+        detail: short(detail, MAX_DETAIL),
+      },
+      nowMs(),
+      this.maxEvents,
+      this.state.stats.eventSeq
+    );
+    this.state.events.unshift(cleaned);
     if (this.state.events.length > this.maxEvents) {
       this.state.events.length = this.maxEvents;
     }
-    return ev;
+    return cleaned;
   }
 
   hydrateSessions(list = []) {
     if (!Array.isArray(list)) return;
     let changed = false;
     for (const item of list) {
-      if (!item || !item.id) continue;
-      const existing = this.state.sessions[item.id];
-      const startedAt = item.time?.created || nowMs();
-      const updatedAt = item.time?.updated || startedAt;
-      const tokens = item.tokens || {};
+      if (!isPlainObject(item)) continue;
+      const id = safeId(item.id);
+      if (!id) continue;
+      const startedAt = nonNegative(item.time?.created, 0) || nowMs();
+      const updatedAt = nonNegative(item.time?.updated, 0) || startedAt;
+      const tokens = isPlainObject(item.tokens) ? item.tokens : {};
+      const input = nonNegative(tokens.input, 0);
+      const output = nonNegative(tokens.output, 0);
+      const cost = nonNegative(item.cost, 0);
+      const outcome = OUTCOMES.includes(item.outcome) ? item.outcome : "";
+      const title = short(item.title, 120);
+      const agent = short(item.agent, 48);
+      const model = formatModel(item.model);
+      const parentID = safeId(item.parentID) || null;
+      const directory = short(item.location?.directory, 240);
+
+      const existing = this._session(id);
       if (existing) {
-        if (!existing.title && item.title) {
-          existing.title = short(item.title, 120);
+        if (!existing.title && title) {
+          existing.title = title;
           changed = true;
         }
-        if (!existing.agent && item.agent) {
-          existing.agent = String(item.agent);
+        if (!existing.agent && agent) {
+          existing.agent = agent;
           changed = true;
         }
-        if (!existing.model && item.model) {
-          existing.model = formatModel(item.model);
+        if (!existing.model && model) {
+          existing.model = model;
           changed = true;
         }
-        if (!existing.parentID && item.parentID) {
-          existing.parentID = item.parentID;
+        if (!existing.parentID && parentID) {
+          existing.parentID = parentID;
           changed = true;
         }
-        if (!existing.directory && item.location?.directory) {
-          existing.directory = String(item.location.directory);
+        if (!existing.directory && directory) {
+          existing.directory = directory;
           changed = true;
         }
-        if (typeof item.cost === "number" && item.cost > (existing.cost || 0)) {
-          existing.cost = item.cost;
+        if (updatedAt > (existing.updatedAt || 0)) {
+          existing.updatedAt = updatedAt;
           changed = true;
         }
-        const tt = tokenTotal(tokens);
-        if (tt > (existing.tokensInput || 0) + (existing.tokensOutput || 0)) {
-          existing.tokensInput = Number(tokens.input) || 0;
-          existing.tokensOutput = Number(tokens.output) || 0;
+        if (cost !== (existing.cost || 0)) {
+          existing.cost = cost;
+          changed = true;
+        }
+        if (input !== (existing.tokensInput || 0) || output !== (existing.tokensOutput || 0)) {
+          existing.tokensInput = input;
+          existing.tokensOutput = output;
+          changed = true;
+        }
+        if (outcome && !existing.outcome && !ACTIVE.has(existing.state)) {
+          existing.outcome = outcome;
           changed = true;
         }
         continue;
       }
-      const s = this.ensureSession(item.id, {
-        parentID: item.parentID || null,
-        title: item.title || "",
-        agent: item.agent || "",
-        model: item.model || "",
-        directory: item.location?.directory || "",
+      const s = this.ensureSession(id, {
+        parentID,
+        title,
+        agent,
+        model,
+        directory,
         startedAt,
         updatedAt,
       });
       if (s) {
-        s.updatedAt = updatedAt;
-        s.outcome = typeof item.outcome === "string" ? item.outcome : "";
-        s.endedAt = !ACTIVE.has(s.state) ? updatedAt : null;
-        s.tokensInput = Number(tokens.input) || 0;
-        s.tokensOutput = Number(tokens.output) || 0;
-        s.cost = Number(item.cost) || 0;
+        s.updatedAt = Math.max(s.updatedAt || 0, updatedAt);
+        s.outcome = outcome;
+        s.endedAt = ACTIVE.has(s.state) ? null : updatedAt;
+        s.tokensInput = input;
+        s.tokensOutput = output;
+        s.cost = cost;
         changed = true;
       }
     }
-    if (changed) this._prune();
-    this._markDirty();
+    if (changed) {
+      this._prune();
+      this._markDirty();
+    }
   }
 
   // ── OpenCode V2 event stream ────────────────────────────────────────────
   applyEvent(ev) {
-    if (!ev || typeof ev !== "object" || !ev.type) return;
-    const data = ev.data && typeof ev.data === "object" ? ev.data : {};
-    const sid = data.sessionID;
+    if (!isPlainObject(ev) || typeof ev.type !== "string" || !ev.type) return;
+    const data = isPlainObject(ev.data) ? ev.data : {};
+    const sid = safeId(data.sessionID);
     const now = nowMs();
     const type = ev.type;
 
     const touch = (s) => {
       if (!s) return;
       s.updatedAt = now;
+      this._prune(s.id);
       this._markDirty();
     };
 
@@ -334,7 +462,7 @@ export class AgentPixelStore {
       case "session.agent.selected": {
         const s = this.ensureSession(sid);
         if (!s) return;
-        if (data.agent) s.agent = String(data.agent);
+        if (data.agent) s.agent = short(data.agent, 48);
         touch(s);
         break;
       }
@@ -361,7 +489,12 @@ export class AgentPixelStore {
       case "session.step.started": {
         const s = this.ensureSession(sid);
         if (!s) return;
-        if (s.state !== "waiting") s.state = "working";
+        if (s.state === "waiting") return;
+        if (s.state !== "working") {
+          s.state = "working";
+          s.outcome = "";
+          s.endedAt = null;
+        }
         s.busySince = s.busySince || now;
         touch(s);
         break;
@@ -419,20 +552,19 @@ export class AgentPixelStore {
         let statusType = "";
         if (type === "session.idle") statusType = "idle";
         else if (typeof data.status === "string") statusType = data.status;
-        else if (data.status && typeof data.status === "object") statusType = data.status.type || "";
-        if (statusType === "busy") {
-          s.state = "working";
+        else if (isPlainObject(data.status)) statusType = String(data.status.type || "");
+        if (statusType === "busy" || statusType === "retry") {
+          if (s.state !== "waiting") s.state = "working";
           s.busySince = s.busySince || now;
-        } else if (statusType === "retry") {
-          s.state = "working";
-          s.busySince = s.busySince || now;
+          s.endedAt = null;
         } else if (statusType === "idle") {
-          if (s.state === "working" || s.state === "waiting") {
+          if (ACTIVE.has(s.state)) {
             s.state = "idle";
             s.busySince = null;
             s.currentTool = "";
             s.currentToolStartedAt = null;
             s.pendingPermission = "";
+            s.endedAt = now;
           }
         }
         touch(s);
@@ -441,18 +573,34 @@ export class AgentPixelStore {
       case "session.usage.updated": {
         const s = this.ensureSession(sid);
         if (!s) return;
-        const tokens = data.tokens || {};
-        s.tokensInput = Number(tokens.input) || 0;
-        s.tokensOutput = Number(tokens.output) || 0;
-        s.cost = Number(data.cost) || s.cost || 0;
+        const tokens = isPlainObject(data.tokens) ? data.tokens : {};
+        s.tokensInput = nonNegative(tokens.input, 0);
+        s.tokensOutput = nonNegative(tokens.output, 0);
+        const cost = finiteNumber(data.cost, NaN);
+        if (Number.isFinite(cost) && cost >= 0) s.cost = cost;
+        touch(s);
+        break;
+      }
+      case "session.step.ended": {
+        // Carries the step's cost/token usage; keep counters fresh when a
+        // runtime emits step events without a separate usage.updated event.
+        const s = this._session(sid);
+        if (!s) return;
+        if (isPlainObject(data.tokens)) {
+          s.tokensInput = nonNegative(data.tokens.input, s.tokensInput || 0);
+          s.tokensOutput = nonNegative(data.tokens.output, s.tokensOutput || 0);
+        }
+        const cost = finiteNumber(data.cost, NaN);
+        if (Number.isFinite(cost) && cost >= 0) s.cost = cost;
         touch(s);
         break;
       }
       case "permission.asked": {
         const s = this.ensureSession(sid);
         if (!s) return;
-        const target = Array.isArray(data.resources) && data.resources.length ? data.resources[0] : "";
-        const detail = `${data.action || "permission"}${target ? " · " + short(target, 56) : ""}`;
+        const target = Array.isArray(data.resources) && data.resources.length ? short(data.resources[0], 56) : "";
+        const action = short(data.action, 32) || "permission";
+        const detail = `${action}${target ? " · " + target : ""}`;
         s.state = "waiting";
         s.pendingPermission = detail;
         touch(s);
@@ -477,6 +625,32 @@ export class AgentPixelStore {
         }
         break;
       }
+      // Fallback tool tracking for runtimes where execute.before/after hooks are unavailable.
+      case "session.tool.input.started": {
+        if (this.meta.toolHooks || !sid || !data.id) break;
+        if (this._toolNames.size > 500) this._toolNames.clear();
+        this._toolNames.set(`${sid}:${short(data.id, 64)}`, short(data.name, 32) || "tool");
+        break;
+      }
+      case "session.tool.called": {
+        if (this.meta.toolHooks || !sid) break;
+        const s = this.ensureSession(sid);
+        const tkey = `${sid}:${short(data.id, 64)}`;
+        const tool = this._toolNames.get(tkey) || "tool";
+        this._toolNames.delete(tkey);
+        this.recordToolBefore({ sessionID: sid, tool, input: data.input, agent: s?.agent || "" });
+        break;
+      }
+      case "session.tool.success":
+      case "session.tool.failed": {
+        if (this.meta.toolHooks || !sid) break;
+        if (type === "session.tool.success") {
+          this.recordToolAfter({ sessionID: sid, status: "completed" });
+        } else {
+          this.recordToolAfter({ sessionID: sid, status: "error", error: data.error });
+        }
+        break;
+      }
       default:
         break;
     }
@@ -484,13 +658,14 @@ export class AgentPixelStore {
 
   // ── Tool hooks (execute.before / execute.after) ─────────────────────────
   recordToolBefore(e) {
-    if (!e || !e.sessionID) return;
+    if (!isPlainObject(e)) return;
+    const sid = safeId(e.sessionID);
+    if (!sid) return;
     const now = nowMs();
-    const sid = String(e.sessionID);
-    const tool = String(e.tool || "tool");
+    const tool = short(e.tool, 32) || "tool";
     const s = this.ensureSession(sid, { agent: e.agent || "" });
     if (!s) return;
-    if (e.agent && !s.agent) s.agent = String(e.agent);
+    if (e.agent && !s.agent) s.agent = short(e.agent, 48);
     if (s.state !== "waiting") s.state = "working";
     s.busySince = s.busySince || now;
     s.currentTool = tool;
@@ -502,27 +677,27 @@ export class AgentPixelStore {
     this.state.stats.tools = (this.state.stats.tools || 0) + 1;
     const sum = summarizeInput(e.input);
     this.pushEvent("tool", sid, s.agent, "started", sum ? `${tool} · ${sum}` : tool);
+    this._prune(sid);
     this._markDirty();
   }
 
   recordToolAfter(e) {
-    if (!e || !e.sessionID) return;
-    const now = nowMs();
-    const sid = String(e.sessionID);
+    if (!isPlainObject(e)) return;
+    const sid = safeId(e.sessionID);
     const s = this._session(sid);
     if (!s) return;
-    const tool = String(e.tool || s.currentTool || "tool");
+    const now = nowMs();
+    const tool = short(e.tool, 32) || s.currentTool || "tool";
     const status = String(e.status || (e.error ? "error" : "completed"));
     const failed = !["completed", "ok", "success", "done"].includes(status.toLowerCase()) || !!e.error;
-    const ms = s.currentToolStartedAt ? Math.max(0, now - s.currentToolStartedAt) : null;
     if (failed) {
-      const msg = short(e.error?.message || e.error?.type || e.error || status, 72);
+      const msg = short(e.error?.message || e.error?.type || e.error || status, 72) || "error";
       s.errors = (s.errors || 0) + 1;
       s.lastError = msg;
       this.state.stats.errors = (this.state.stats.errors || 0) + 1;
       this.pushEvent("error", sid, s.agent, "tool_failed", `${tool}: ${msg}`);
     }
-    if (s.currentTool === tool) {
+    if (s.currentTool === tool || !e.tool) {
       s.currentTool = "";
       s.currentToolStartedAt = null;
     }
@@ -530,10 +705,11 @@ export class AgentPixelStore {
     this._markDirty();
   }
 
-  _prune() {
+  _prune(protectId) {
     const entries = Object.values(this.state.sessions);
     if (entries.length <= this.maxSessions) return;
     const keep = new Set();
+    if (protectId && this.state.sessions[protectId]) keep.add(protectId);
     for (const s of entries) if (ACTIVE.has(s.state)) keep.add(s.id);
     const rest = entries
       .filter((s) => !keep.has(s.id))

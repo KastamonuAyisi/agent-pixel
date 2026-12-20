@@ -22,6 +22,7 @@ function mockCtx({ initialSessions = [] } = {}) {
   const queue = [];
   let wake = null;
   const hooks = {};
+  const disposed = [];
   const ctx = {
     app: { version: "2.6.6", name: "opencode" },
     location: { directory: "/work/demo" },
@@ -47,7 +48,11 @@ function mockCtx({ initialSessions = [] } = {}) {
     tool: {
       async hook(name, cb) {
         hooks[name] = cb;
-        return { dispose: async () => {} };
+        return {
+          dispose: async () => {
+            disposed.push(name);
+          },
+        };
       },
     },
     session: {
@@ -60,6 +65,7 @@ function mockCtx({ initialSessions = [] } = {}) {
   return {
     ctx,
     hooks,
+    disposed,
     push(ev) {
       queue.push(ev);
       if (wake) {
@@ -151,10 +157,46 @@ test("plugin setup starts a panel, wires events + hooks and cleans up", async (t
   assert.match(html, /AGENT PIXEL/);
   assert.match(html, /manifest\.webmanifest/);
 
-  // cleanup closes the server and stops hydration timer
+  // cleanup closes the server, stops hydration timer and disposes tool hooks
   await cleanup();
   assert.equal(globalThis.__agentPixel, undefined);
+  assert.deepEqual(m.disposed.sort(), ["execute.after", "execute.before"]);
   await assert.rejects(() => fetch(`${panel.url}/api/state`));
+});
+
+test("event stream reconnects with backoff when the stream ends", async (t) => {
+  process.env.AGENT_PIXEL_STATE_DIR = tmpDir("reconnect");
+  process.env.AGENT_PIXEL_PORT = "0";
+  let subscriptions = 0;
+  const ctx = {
+    app: { version: "2.6.6", name: "opencode" },
+    location: { directory: "/work/demo" },
+    event: {
+      subscribe() {
+        subscriptions++;
+        const n = subscriptions;
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "session.created", data: { sessionID: `ses_try_${n}`, title: `Try ${n}`, agent: "build" } };
+          },
+        };
+      },
+    },
+    session: {
+      async list() {
+        return { data: [] };
+      },
+    },
+  };
+  const cleanup = await AgentPixelPlugin.setup(ctx);
+  t.after(async () => {
+    if (globalThis.__agentPixel) await cleanup();
+  });
+  await wait(1400);
+  assert.ok(subscriptions >= 2, `expected the stream to be reopened, got ${subscriptions} subscription(s)`);
+  const ids = globalThis.__agentPixel.store.snapshot().sessions.map((s) => s.id);
+  assert.ok(ids.includes("ses_try_1") && ids.includes("ses_try_2"), `unexpected sessions: ${ids}`);
+  await cleanup();
 });
 
 test("demo mode produces a live scripted crew", async () => {

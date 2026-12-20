@@ -1,5 +1,6 @@
 // Agent Pixel — tiny zero-dependency HTTP server (dashboard + PWA + JSON API).
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -33,9 +34,29 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
   "Cross-Origin-Opener-Policy": "same-origin",
-  "Content-Security-Policy":
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'",
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
+
+// The dashboard script lives inline in index.html, so instead of allowing all
+// inline scripts we allow only the exact hash(es) of the script block(s).
+function buildCsp(uiRoot) {
+  const hashes = [];
+  try {
+    const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+    for (const m of html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)) {
+      const digest = crypto.createHash("sha256").update(m[1].replace(/\r\n?/g, "\n"), "utf8").digest("base64");
+      hashes.push(`'sha256-${digest}'`);
+    }
+  } catch {
+    // fall back to no inline script permission; the page will still be served
+  }
+  const scriptSrc = ["'self'", ...hashes].join(" ");
+  return (
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+    `script-src ${scriptSrc}; connect-src 'self'; manifest-src 'self'; worker-src 'self'; ` +
+    "base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+  );
+}
 
 function platformName() {
   switch (process.platform) {
@@ -104,9 +125,9 @@ export function systemInfo() {
   };
 }
 
-function send(req, res, status, body, headers = {}) {
+function send(req, res, status, body, headers = {}, base = SECURITY_HEADERS) {
   let payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
-  const out = { ...SECURITY_HEADERS, ...headers };
+  const out = { ...base, ...headers };
   const accept = String(req.headers["accept-encoding"] || "");
   const type = String(out["Content-Type"] || "");
   const compressible = /json|text|javascript|manifest|xml|svg/i.test(type);
@@ -125,21 +146,93 @@ function send(req, res, status, body, headers = {}) {
   else res.end(payload);
 }
 
-function json(req, res, status, data, extraHeaders = {}) {
-  send(req, res, status, JSON.stringify(data), {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    ...extraHeaders,
-  });
+function json(req, res, status, data, extraHeaders = {}, base = SECURITY_HEADERS) {
+  send(
+    req,
+    res,
+    status,
+    JSON.stringify(data),
+    {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+    base
+  );
 }
 
-export function createPanelHandler({ uiDir, store, extraMeta = () => ({}) }) {
+function hostnameFromHostHeader(value) {
+  if (!value) return "";
+  const v = String(value).trim().toLowerCase();
+  if (v.startsWith("[")) {
+    const end = v.indexOf("]");
+    return end > 0 ? v.slice(0, end + 1) : v;
+  }
+  return v.split(":")[0];
+}
+
+function originHostname(value) {
+  try {
+    const u = new URL(String(value));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return u.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isLoopbackHost(host) {
+  const h = String(host || "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+export function allowedLoopbackHosts(host, extra = "") {
+  const set = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  const h = String(host || "").trim().toLowerCase();
+  if (h) {
+    set.add(h);
+    if (h.includes(":") && !h.startsWith("[")) set.add(`[${h}]`);
+  }
+  try {
+    const hn = os.hostname().toLowerCase();
+    if (hn) set.add(hn);
+  } catch {
+    // ignore
+  }
+  for (const item of String(extra || "").split(",")) {
+    const v = item.trim().toLowerCase();
+    if (v) set.add(v);
+  }
+  return set;
+}
+
+export function createPanelHandler({ uiDir, store, extraMeta = () => ({}), enforceHost = false, allowedHosts = null }) {
   const uiRoot = path.resolve(uiDir);
+  const security = {
+    ...SECURITY_HEADERS,
+    "Content-Security-Policy": buildCsp(uiRoot),
+  };
   return (req, res) => {
+    const j = (status, data, extraHeaders = {}) => json(req, res, status, data, extraHeaders, security);
     try {
+      if (enforceHost && allowedHosts) {
+        const hostName = hostnameFromHostHeader(req.headers.host);
+        if (!hostName || !allowedHosts.has(hostName)) {
+          j(403, { error: "forbidden_host" });
+          return;
+        }
+        const origin = req.headers.origin;
+        if (origin !== undefined) {
+          const oh = originHostname(origin);
+          if (!oh || !allowedHosts.has(oh)) {
+            j(403, { error: "forbidden_origin" });
+            return;
+          }
+        }
+      }
       const method = req.method || "GET";
       if (method !== "GET" && method !== "HEAD") {
-        json(req, res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        j(405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
         return;
       }
       let pathname = "/";
@@ -157,34 +250,34 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}) }) {
           ...extraMeta(),
           serverTime: Date.now(),
         };
-        json(req, res, 200, data);
+        j(200, data);
         return;
       }
       if (pathname === "/api/health") {
-        json(req, res, 200, { ok: true, version: store.snapshot().version, time: Date.now() });
+        j(200, { ok: true, version: store.snapshot().version, time: Date.now() });
         return;
       }
       if (pathname === "/api/demo") {
         const snap = store.snapshot();
-        json(req, res, 200, { demo: !!snap.demo, version: snap.version });
+        j(200, { demo: !!snap.demo, version: snap.version });
         return;
       }
 
       const entry = STATIC[pathname];
       if (!entry) {
-        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" });
+        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" }, security);
         return;
       }
       const filePath = path.resolve(uiRoot, entry.file);
       if (!filePath.startsWith(uiRoot + path.sep)) {
-        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" });
+        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" }, security);
         return;
       }
       let body;
       try {
         body = fs.readFileSync(filePath);
       } catch {
-        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" });
+        send(req, res, 404, "Not found", { "Content-Type": "text/plain; charset=utf-8" }, security);
         return;
       }
       const ext = path.extname(entry.file).toLowerCase();
@@ -193,10 +286,10 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}) }) {
         "Cache-Control": entry.cache,
       };
       if (entry.sw) headers["Service-Worker-Allowed"] = "/";
-      send(req, res, 200, body, headers);
-    } catch (e) {
+      send(req, res, 200, body, headers, security);
+    } catch {
       try {
-        json(req, res, 500, { error: "internal_error", message: String(e?.message || e).slice(0, 200) });
+        j(500, { error: "internal_error" });
       } catch {
         try {
           res.destroy();
@@ -233,17 +326,23 @@ export async function startPanel({
   fallbackPorts = 10,
   log = () => {},
 }) {
-  const handler = createPanelHandler({ uiDir, store, extraMeta });
+  const loopbackOnly = isLoopbackHost(host);
+  const allowedHosts = loopbackOnly ? allowedLoopbackHosts(host, process.env.AGENT_PIXEL_ALLOWED_HOSTS || "") : null;
+  const handler = createPanelHandler({ uiDir, store, extraMeta, enforceHost: loopbackOnly, allowedHosts });
   let lastErr = null;
-  for (let i = 0; i <= fallbackPorts; i++) {
-    const candidate = Number(port) + i;
+  const basePort = Number(port);
+  const attempts = basePort === 0 ? 0 : fallbackPorts;
+  for (let i = 0; i <= attempts; i++) {
+    const candidate = basePort + i;
     const server = http.createServer(handler);
     server.keepAliveTimeout = 5000;
     try {
       await listenOnce(server, host, candidate);
       const addr = server.address();
       const boundPort = addr && typeof addr === "object" ? addr.port : candidate;
-      const url = `http://${host}:${boundPort}`;
+      const rawHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
+      const urlHost = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+      const url = `http://${urlHost}:${boundPort}`;
       store.meta = { ...(store.meta || {}), port: boundPort };
       log(`panel ready: ${url}`);
       return {
