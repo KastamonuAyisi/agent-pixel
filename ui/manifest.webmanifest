@@ -7,6 +7,7 @@
   "start_url": "/",
   "scope": "/",
   "id": "/",
+  "categories": ["developer", "productivity", "utilities"],
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",

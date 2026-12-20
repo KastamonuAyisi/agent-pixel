@@ -1,7 +1,9 @@
-// Agent Pixel — OpenCode V2 plugin entry.
+// Agent Pixel — OpenCode V2 plugin entry (V2 only; there is no V1 shim).
 //
 // A plain object (not a class / callable) because the V2 loader
-// schema-validates the default export against `typeof === "object"`.
+// schema-validates the default export against `typeof === "object"`; this is
+// the same shape `Plugin.define({ id, setup })` produces, without pulling in a
+// runtime dependency. Verified against OpenCode 2.6.6.
 // `setup(ctx)` starts the in-process panel, subscribes to the event stream,
 // wires tool hooks and hydrates sessions from OpenCode's session list.
 
@@ -248,11 +250,6 @@ const AgentPixelPlugin = {
     globalThis.__agentPixel = { panel, store, cleanup };
     if (panel) log(`panel ready at ${panel.url} (state: ${store.stateDir})`);
     return cleanup;
-  },
-
-  // OpenCode 1.x entrypoint (harmless no-op for older runtimes).
-  async server() {
-    return {};
   },
 };
 

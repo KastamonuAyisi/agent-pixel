@@ -157,7 +157,7 @@
   .gorev .meta{font-size:10px;color:var(--soluk);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .gorev .sure{font-size:10px;color:var(--uyari);white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
   .gorev .sag{display:flex;align-items:center;gap:6px}
-  .gorev .kalem{width:24px;height:24px;display:grid;place-items:center;background:#0c1230;border:2px solid #26335f;color:#bfdbfe;cursor:pointer;font-size:12px;line-height:1;padding:0}
+  .gorev .kalem{width:26px;height:26px;display:grid;place-items:center;background:#0c1230;border:2px solid #26335f;color:#bfdbfe;cursor:pointer;font-size:12px;line-height:1;padding:0}
   .gorev .kalem:hover{border-color:#4b64c8;color:#fff}
   .hedef{font-size:9px;font-weight:700;letter-spacing:1px;padding:2px 5px;border:2px solid #2a3a78;background:#0e1638;color:#cfd9ff;white-space:nowrap;text-transform:uppercase}
   .hedef.working{border-color:#806018;color:var(--uyari)} .hedef.waiting{border-color:#6b21a8;color:#d8b4fe}
@@ -180,7 +180,8 @@
 
   /* ---------- feed ---------- */
   .filtreler{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
-  .filtre{font:inherit;font-size:10px;letter-spacing:1px;padding:6px 11px;background:#080c20;color:var(--soluk);border:2px solid #223061;cursor:pointer;touch-action:manipulation}
+  .filtre{font:inherit;font-size:10px;letter-spacing:1px;padding:6px 11px;min-height:26px;background:#080c20;color:var(--soluk);border:2px solid #223061;cursor:pointer;touch-action:manipulation}
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
   .filtre.secili{color:#fff;border-color:#4b64c8;background:#152052}
   .akis{display:grid;gap:5px;max-height:420px;overflow:auto;padding-right:4px;align-content:start}
   .olay{display:grid;grid-template-columns:62px auto minmax(0,1fr);gap:7px;align-items:baseline;font-size:11.5px;background:#080c20;border-left:3px solid #2a3a78;padding:4px 7px}
@@ -305,11 +306,12 @@
       <section class="kutu">
         <h2><span id="akisBaslik">LIVE FEED</span> <span class="sayac" id="akisOzet"></span><span class="cizgi"></span></h2>
         <div class="filtreler" id="filtreler"></div>
-        <div class="akis" id="akis"></div>
+        <div class="akis" id="akis" role="log" aria-label="Live feed"></div>
       </section>
     </div>
   </div>
   <div class="dipnot"><span id="dipnot"></span> · <span id="baglantiDurum"></span></div>
+  <div id="duyuru" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 </div>
 
 <div id="karartma" class="karartma gizli"></div>
@@ -363,7 +365,7 @@ const T = TR ? {
   toolRun:"araç çalışıyor", sesWorking:"çalışıyor", sesWorkingSub:"alt ajan çalışıyor",
   nWorking:"{n} AJAN ÇALIŞIYOR", nWaiting:"{n} AJAN İZİN BEKLİYOR", nError:"{n} HATA", allIdle:"BEKLEMEDE", noSessions:"OTURUM YOK",
   disconnected:"BAĞLANTI KOPTU", reconnecting:"pano sunucusuna ulaşılamıyor — yeniden deneniyor…",
-  reconnectAgo:"bağlantı koptu · son veri {n} sn önce",
+  reconnectAgo:"bağlantı koptu · {n} sn önceki kayıtlı veri gösteriliyor",
   demoBadge:"DEMO", demoStrip:"DEMO MODU — bu ekrandaki ajanlar örnek veridir. Gerçek oturumlar için OpenCode'u agent-pixel eklentisiyle başlatın.",
   emptyTitle:"Henüz ajan yok", emptyBody:"OpenCode'da bir sohbet başlatın; oturumunuz, alt ajanlarınız ve araç çağrılarınız burada pixel karakterlere dönüşsün.",
   emptyHint:"Panoyu denemek için: {open}agent-pixel demo{close}",
@@ -374,7 +376,7 @@ const T = TR ? {
   noTools:"Henüz araç çağrısı yok.", noEvents:"Henüz olay yok.",
   fAll:"TÜMÜ", fTools:"ARAÇLAR", fDone:"BİTENLER", fErrors:"HATALAR", fPerm:"İZİNLER",
   feedCount:"{n} olay", host:"makine", uptime:"açık", port:"port", node:"Node", opencode:"OpenCode",
-  cpu:"CPU", ram:"RAM", disk:"SİSTEM", autoRefresh:"otomatik yenileme 2 sn", serverTime:"sunucu saati",
+  cpu:"CPU", ram:"RAM", disk:"SİSTEM", autoRefresh:"otomatik yenileme 1,5 sn", liveStream:"canlı akış", feedLabel:"Canlı olay akışı", serverTime:"sunucu saati",
   connected:"bağlantı canlı", disconnectedShort:"bağlantı koptu",
   customize:"KARAKTERİ ÖZELLEŞTİR", displayName:"GÖRÜNEN AD", namePlaceholder:"örn. Kaptan",
   spriteStyle:"STİL", palette:"PALET", colors:"RENKLER", hair:"Saç / Kask", accent:"Vurgu", outfit:"Kıyafet", skin:"Ten",
@@ -398,7 +400,7 @@ const T = TR ? {
   toolRun:"running tool", sesWorking:"working", sesWorkingSub:"subagent working",
   nWorking:"{n} AGENT WORKING", nWorkingPlural:"{n} AGENTS WORKING", nWaiting:"{n} NEED INPUT", nError:"{n} ERROR", allIdle:"IDLE", noSessions:"NO SESSIONS",
   disconnected:"DISCONNECTED", reconnecting:"panel server unreachable — retrying…",
-  reconnectAgo:"connection lost · last data {n}s ago",
+  reconnectAgo:"connection lost · showing saved data from {n}s ago",
   demoBadge:"DEMO", demoStrip:"DEMO MODE — these agents are sample data. Start OpenCode with the agent-pixel plugin for your real sessions.",
   emptyTitle:"No agents yet", emptyBody:"Start a chat in OpenCode; your sessions, subagents and tool calls will show up here as pixel characters.",
   emptyHint:"To try the panel: {open}agent-pixel demo{close}",
@@ -409,7 +411,7 @@ const T = TR ? {
   noTools:"No tool calls yet.", noEvents:"No events yet.",
   fAll:"ALL", fTools:"TOOLS", fDone:"DONE", fErrors:"ERRORS", fPerm:"PERMISSIONS",
   feedCount:"{n} events", host:"host", uptime:"uptime", port:"port", node:"Node", opencode:"OpenCode",
-  cpu:"CPU", ram:"RAM", disk:"SYSTEM", autoRefresh:"auto refresh 2s", serverTime:"server time",
+  cpu:"CPU", ram:"RAM", disk:"SYSTEM", autoRefresh:"auto refresh 1.5s", liveStream:"live stream", feedLabel:"Live event feed", serverTime:"server time",
   connected:"connection live", disconnectedShort:"connection lost",
   customize:"CUSTOMIZE CHARACTER", displayName:"DISPLAY NAME", namePlaceholder:"e.g. Captain",
   spriteStyle:"SPRITE STYLE", palette:"PALETTE", colors:"COLORS", hair:"Hair / helmet", accent:"Accent", outfit:"Outfit", skin:"Skin",
@@ -585,18 +587,40 @@ const AGENT_LOOKS = {
 
 const CUSTOM_KEY = "agent-pixel.custom.v1";
 const FILTER_KEY = "agent-pixel.filter.v1";
+const SNAP_KEY = "agent-pixel.snapshot.v1";
 
 /* ================================================================== state */
 let durum = null;
 let bagli = true;
 let sonBasarili = 0;
 let istekSuruyor = false;
+let yenidenGerek = false;
 let yenileTimer = null;
+let sseSource = null;
+let sseOpen = false;
+let sseRetryMs = 2000;
+let sonDuyuru = 0;
 let seciliFiltre = "all";
 let sonOlayId = null;
 let ilkYukleme = true;
 let custom = loadCustom();
 let drawer = { open:false, sid:null, draft:null, msg:"", msgOk:true, opener:null };
+
+function saveSnapshot(d){
+  try{
+    const text = JSON.stringify({ savedAt: Date.now(), data: d });
+    if(text.length > 400000) return;
+    localStorage.setItem(SNAP_KEY, text);
+  }catch(e){}
+}
+function loadSnapshot(){
+  try{
+    const raw = JSON.parse(localStorage.getItem(SNAP_KEY) || "null");
+    if(!raw || typeof raw !== "object" || !raw.data || typeof raw.data !== "object") return null;
+    if(!Array.isArray(raw.data.sessions) || !raw.data.stats) return null;
+    return { savedAt: Number(raw.savedAt) || 0, data: raw.data };
+  }catch(e){ return null; }
+}
 
 function esc(s){
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -850,7 +874,7 @@ function renderCards(){
           <span class="etiket">${esc(stLabel)}</span>
           <span class="btext">${esc(bubble)}${state==="working" ? '<span class="noktalar"></span>' : ""}</span>
         </div>
-        <div class="sprite-wrap"><canvas class="sprite ${esc(state)}" width="16" height="16" data-sprite="${esc(s.id)}" role="img" aria-label="${esc(name)} ${esc(T.pixelChar)}"></canvas></div>
+        <div class="sprite-wrap"><canvas class="sprite ${esc(state)}" width="16" height="16" data-sprite="${esc(s.id)}" role="img" aria-label="${esc(name)} — ${esc(stLabel)}, ${esc(rol)}"></canvas></div>
         <div class="platform"></div>
       </div>
       <div class="gorev-ad" title="${esc(s.title)}">${esc(s.title || "—")}</div>
@@ -958,7 +982,17 @@ function renderFeed(){
   document.getElementById("akisOzet").textContent = fmt(T.feedCount, {n: filt.length});
   const el = document.getElementById("akis");
   const top = el.scrollTop;
-  if(!filt.length){ el.innerHTML = '<div class="bos">' + esc(T.noEvents) + '</div>'; sonOlayId = events.reduce((a,e)=>Math.max(a, e.id||0), 0); ilkYukleme = false; return; }
+  // Announce only genuinely new events, throttled to one message per 3 s.
+  const enBuyuk = events.reduce((a,e)=>Math.max(a, e.id||0), 0);
+  if(!ilkYukleme && sonOlayId != null && enBuyuk > sonOlayId && Date.now() - sonDuyuru > 3000){
+    const yeniOlay = events.find(e => (e.id||0) > sonOlayId);
+    if(yeniOlay){
+      sonDuyuru = Date.now();
+      const duyuru = document.getElementById("duyuru");
+      if(duyuru) duyuru.textContent = String(yeniOlay.agent || "agent").toUpperCase() + ": " + String(yeniOlay.detail || yeniOlay.op || "");
+    }
+  }
+  if(!filt.length){ el.innerHTML = '<div class="bos">' + esc(T.noEvents) + '</div>'; sonOlayId = enBuyuk; ilkYukleme = false; return; }
   el.innerHTML = filt.map(e => {
     const yeni = !ilkYukleme && sonOlayId != null && (e.id || 0) > sonOlayId;
     const agent = String(e.agent || "agent").toUpperCase();
@@ -977,7 +1011,7 @@ function renderFooter(){
   const pl = durum.plugin || {};
   const parts = ["Agent Pixel v" + (durum.version || "?")];
   if(durum.demo) parts.push(T.demoBadge);
-  parts.push(T.autoRefresh);
+  parts.push(sseOpen ? T.liveStream : T.autoRefresh);
   if(pl.opencodeVersion) parts.push("OpenCode v" + pl.opencodeVersion);
   if(pl.hostname) parts.push(pl.hostname);
   document.getElementById("dipnot").textContent = parts.join(" · ");
@@ -986,9 +1020,9 @@ function renderFooter(){
     : '<span class="baglanti">' + esc(T.disconnectedShort) + '</span>';
 }
 
-/* ================================================================== polling */
+/* ================================================================== live stream + polling */
 async function yenile(){
-  if(istekSuruyor) return;
+  if(istekSuruyor){ yenidenGerek = true; return; }
   istekSuruyor = true;
   const kontrol = new AbortController();
   const zamanAsimi = setTimeout(() => kontrol.abort(), 6000);
@@ -998,6 +1032,7 @@ async function yenile(){
     durum = await r.json();
     sonBasarili = Date.now();
     bagli = true;
+    saveSnapshot(durum);
     render();
   }catch(e){
     bagli = false;
@@ -1005,7 +1040,29 @@ async function yenile(){
   }finally{
     clearTimeout(zamanAsimi);
     istekSuruyor = false;
+    if(yenidenGerek){ yenidenGerek = false; setTimeout(yenile, 0); }
   }
+}
+function connectSSE(){
+  if(typeof EventSource !== "function" || sseSource) return;
+  try{
+    sseSource = new EventSource("/api/events");
+  }catch(e){
+    sseSource = null;
+    return;
+  }
+  sseSource.addEventListener("open", () => { sseOpen = true; sseRetryMs = 2000; });
+  sseSource.addEventListener("update", () => { if(!document.hidden) yenile(); });
+  sseSource.addEventListener("error", () => {
+    sseOpen = false;
+    if(sseSource && sseSource.readyState === 2){
+      try{ sseSource.close(); }catch(e){}
+      sseSource = null;
+      const wait = sseRetryMs;
+      sseRetryMs = Math.min(30000, sseRetryMs * 2);
+      setTimeout(connectSSE, wait);
+    }
+  });
 }
 function renderDisconnected(){
   const rozet = document.getElementById("genelRozet");
@@ -1024,7 +1081,8 @@ function yenileDongusu(){
   yenile().finally(() => {
     clearTimeout(yenileTimer);
     yenileTimer = null;
-    if(!document.hidden) yenileTimer = setTimeout(yenileDongusu, 1500);
+    // With a live SSE stream the poll is only a safety net; without one, poll fast.
+    if(!document.hidden) yenileTimer = setTimeout(yenileDongusu, sseOpen ? 10000 : 1500);
   });
 }
 document.addEventListener("visibilitychange", () => {
@@ -1219,6 +1277,7 @@ function applyStatic(){
   document.getElementById("sistemBaslik").textContent = T.system;
   document.getElementById("aracBaslik").textContent = T.tools;
   document.getElementById("akisBaslik").textContent = T.feed;
+  document.getElementById("akis").setAttribute("aria-label", T.feedLabel);
   document.getElementById("kurBtn").textContent = T.install;
   document.getElementById("cH").setAttribute("aria-label", T.hair);
   document.getElementById("cA").setAttribute("aria-label", T.accent);
@@ -1261,11 +1320,19 @@ if("serviceWorker" in navigator){
   window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
 }
 
+const cachedSnap = loadSnapshot();
+if(cachedSnap && cachedSnap.data){
+  durum = cachedSnap.data;
+  sonBasarili = cachedSnap.savedAt || 0;
+  bagli = false;
+}
 applyStatic();
 renderFilters();
 renderDrawerTexts();
 saatGuncelle();
 setInterval(saatGuncelle, 1000);
+if(durum) render();
+connectSSE();
 yenileDongusu();
 requestAnimationFrame(animasyon);
 </script>

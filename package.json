@@ -1,6 +1,6 @@
 {
   "name": "opencode-agent-pixel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pixel-art dashboard that watches your OpenCode agents live: sessions, subagents, tool calls, tokens and cost as customizable retro characters.",
   "type": "module",
   "license": "MIT",

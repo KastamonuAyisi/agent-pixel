@@ -3,6 +3,35 @@
 All notable changes to Agent Pixel are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — 2026-12-20
+
+Live updates, exports, diagnostics and deeper hardening.
+
+### Added
+
+- Server-Sent Events endpoint `GET /api/events` (initial `update`, debounced broadcasts on state changes, 20 s heartbeat, `retry: 3000`, max 32 clients) and `store.subscribe()`; the dashboard switches to a 10 s safety poll while the stream is open and falls back to 1.5 s polling when it is not.
+- Offline snapshot: the dashboard caches the latest `/api/state` response in `localStorage` (`agent-pixel.snapshot.v1`) and shows it with a "connection lost · showing saved data from Ns ago" notice while the server is unreachable. EventSource reconnects use exponential backoff.
+- `GET /api/export?format=json|csv` and CLI `agent-pixel export [--format json|csv] [--out <file>]`. CSV export neutralises spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR) and both formats are served with attachment headers.
+- CLI `agent-pixel doctor [--json]`: checks Node version, state directory writability, state file validity and running panel; exits `1` on failure.
+- `/api/health` now reports `demo`, `schema`, `uptimeSec` and `sseClients` in addition to `ok`, `version` and `time`.
+- Dashboard accessibility: `role="log"` live feed with an `aria-live="polite"` announcer (throttled to one announcement per 3 s), descriptive sprite labels, `.sr-only` helper and 26 px minimum hit targets for filter and clear buttons.
+- Repo hygiene: Dependabot config, CodeQL default setup, SHA-pinned GitHub Actions, issue forms (bug, feature, question + security link), PR template, `CODE_OF_CONDUCT.md`, `CODEOWNERS`, social preview asset, guarded npm Trusted Publishing workflow, `npm pack --dry-run` in CI, Node 24 in the CI matrix.
+- README: badges, CLI diagnostics/export docs, API endpoint table, updating/uninstalling, FAQ, privacy and roadmap sections, V2-only plugin note.
+
+### Changed
+
+- Version bumped to `0.3.0` (package, plugin `VERSION`, service worker cache name).
+- Plugin default export is now strictly `{ id, setup(ctx) }`; the no-op V1 `server()` method was removed. Agent Pixel requires OpenCode V2.
+- Service worker static assets use stale-while-revalidate so updates land without blocking on the network; HTML stays network-first and `/api/*` is never cached.
+- Manifest adds `categories`.
+
+### Security
+
+- Non-loopback `--host` / `AGENT_PIXEL_HOST` binds are refused unless `AGENT_PIXEL_ALLOW_REMOTE=1` is set; when remote or reverse-proxy hosts are configured the full host/origin checks still apply.
+- Requests labelled `Sec-Fetch-Site: cross-site` / `same-site` are rejected with `403` (`forbidden_fetch_site`).
+- New `Permissions-Policy` (camera, microphone, geolocation, USB, payment, sensors disabled) and `X-DNS-Prefetch-Control: off` headers; SSE responses carry `Cache-Control: no-store` and the full security header set.
+- `state.json` format unchanged (schema 1); docs updated for the `localStorage` snapshot and export behaviour.
+
 ## [0.2.0] — 2026-12-20
 
 Hardening and polish release: ready for anyone to clone and run.
@@ -58,5 +87,6 @@ Initial public release.
 - Privacy-friendly state: only session metadata, tool names/hints, token counts and cost persisted atomically to `~/.agent-pixel/state.json`.
 - Tests with `node:test`, MIT license, README with screenshots.
 
+[0.3.0]: https://github.com/KastamonuAyisi/agent-pixel/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KastamonuAyisi/agent-pixel/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/KastamonuAyisi/agent-pixel/releases/tag/v0.1.0

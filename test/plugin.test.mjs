@@ -79,6 +79,15 @@ function mockCtx({ initialSessions = [] } = {}) {
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+test("plugin default export matches the OpenCode V2 plain-object shape", () => {
+  assert.equal(typeof AgentPixelPlugin, "object");
+  assert.ok(AgentPixelPlugin && !Array.isArray(AgentPixelPlugin));
+  assert.equal(AgentPixelPlugin.id, "agent-pixel");
+  assert.equal(typeof AgentPixelPlugin.setup, "function");
+  assert.equal(AgentPixelPlugin.server, undefined, "V2-only plugin: no silent no-op V1 entrypoint");
+  assert.equal(AgentPixelPlugin.version, AgentPixelStore ? JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version : "");
+});
+
 test("plugin setup starts a panel, wires events + hooks and cleans up", async (t) => {
   process.env.AGENT_PIXEL_STATE_DIR = tmpDir("plugin");
   process.env.AGENT_PIXEL_PORT = "0";

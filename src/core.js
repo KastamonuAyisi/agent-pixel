@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 const MAX_SESSIONS = 40;
 const MAX_EVENTS = 140;
@@ -153,9 +153,27 @@ export class AgentPixelStore {
     this._saveTimer = null;
     this._dirty = false;
     this._closed = false;
+    this._listeners = new Set();
     this._toolNames = new Map();
     this.state = this._empty();
     if (persist) this.load();
+  }
+
+  /** Register a change callback; returns an unsubscribe function. */
+  subscribe(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._listeners.add(fn);
+    return () => this._listeners.delete(fn);
+  }
+
+  _notify() {
+    for (const fn of this._listeners) {
+      try {
+        fn();
+      } catch {
+        // a broken listener must never stop the store
+      }
+    }
   }
 
   _empty() {
@@ -218,6 +236,7 @@ export class AgentPixelStore {
     if (this._closed) return;
     this._dirty = true;
     this.state.updatedAt = nowMs();
+    this._notify();
     if (!this.persist) return;
     if (this._saveTimer) return;
     this._saveTimer = setTimeout(() => {

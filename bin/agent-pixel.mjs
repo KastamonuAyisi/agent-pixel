@@ -3,12 +3,13 @@
 // snapshot OpenCode's plugin saved, or open the running panel in a browser.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AgentPixelStore, VERSION } from "../src/core.js";
 import { startDemo } from "../src/demo.js";
-import { startPanel } from "../src/server.js";
+import { sessionsToCsv, startPanel } from "../src/server.js";
 import { UI_DIR } from "../src/index.js";
 
 const HELP = `
@@ -18,6 +19,8 @@ Usage:
   agent-pixel [start] [options]   Start the local panel
   agent-pixel demo [options]      Start with a scripted demo crew
   agent-pixel open [options]      Open the running panel in your browser
+  agent-pixel doctor [options]    Check Node, state dir, state file and running panel
+  agent-pixel export [options]    Export sessions as JSON or CSV
   agent-pixel version             Print version
   agent-pixel help                Show this help
 
@@ -25,6 +28,9 @@ Options:
   -p, --port <n>        Port to listen on (default 8790, tries next 10 ports if busy; 0 = any free port)
       --host <addr>     Bind address (default 127.0.0.1)
       --state-dir <dir> Where state.json lives (default ~/.agent-pixel)
+      --format <fmt>    Export format: json (default) or csv
+      --out <file>      Write export output to a file instead of stdout
+      --json            Machine-readable output for doctor
       --demo            Use the scripted demo crew instead of the saved snapshot
       --no-persist      Do not read/write state.json
       --no-open         Do not open the browser automatically
@@ -35,11 +41,14 @@ Options:
 Environment (CLI flags win over environment variables):
   AGENT_PIXEL_PORT, AGENT_PIXEL_HOST, AGENT_PIXEL_STATE_DIR, AGENT_PIXEL_PERSIST=0,
   AGENT_PIXEL_NO_OPEN=1, AGENT_PIXEL_ALLOWED_HOSTS=host1,host2
+  AGENT_PIXEL_ALLOW_REMOTE=1 (required before binding a non-loopback --host)
 
 Examples:
   agent-pixel demo
   agent-pixel --port 9000 --no-open
   agent-pixel open
+  agent-pixel doctor
+  agent-pixel export --format csv --out sessions.csv
 `.trim();
 
 function parsePort(value) {
@@ -60,6 +69,9 @@ function parseArgs(argv) {
     demo: false,
     persist: true,
     open: true,
+    format: "json",
+    out: "",
+    json: false,
     error: "",
   };
   const rest = [...argv];
@@ -104,6 +116,24 @@ function parseArgs(argv) {
       const v = a.slice(12);
       if (!v) args.error = "Missing value for --state-dir.";
       else args.stateDir = v;
+    } else if (a === "--format" || a === "-f") {
+      const v = rest.shift();
+      if (!v || v.startsWith("-")) args.error = "Missing value for --format.";
+      else args.format = v;
+    } else if (a.startsWith("--format=")) {
+      const v = a.slice(9);
+      if (!v) args.error = "Missing value for --format.";
+      else args.format = v;
+    } else if (a === "--out" || a === "-o") {
+      const v = rest.shift();
+      if (!v || v.startsWith("-")) args.error = "Missing value for --out.";
+      else args.out = v;
+    } else if (a.startsWith("--out=")) {
+      const v = a.slice(6);
+      if (!v) args.error = "Missing value for --out.";
+      else args.out = v;
+    } else if (a === "--json") {
+      args.json = true;
     } else if (a === "--demo") {
       args.demo = true;
     } else if (a === "--no-persist") {
@@ -195,6 +225,125 @@ function probePanel(host, port, timeoutMs = 400) {
   });
 }
 
+async function resolvePanelTarget(args) {
+  const envPort = parsePort(process.env.AGENT_PIXEL_PORT);
+  const envHost = process.env.AGENT_PIXEL_HOST || "";
+  const port = args.portExplicit ? args.port : envPort !== null ? envPort : args.port;
+  const host = args.hostExplicit ? args.host : envHost || args.host;
+  const displayHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
+  return { port, host, displayHost };
+}
+
+function resolveStateDir(args) {
+  return args.stateDir || process.env.AGENT_PIXEL_STATE_DIR || path.join(os.homedir(), ".agent-pixel");
+}
+
+async function cmdDoctor(args) {
+  const stateDir = resolveStateDir(args);
+  const checks = [];
+  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+
+  const major = Number(String(process.versions.node).split(".")[0]);
+  add("node", Number.isFinite(major) && major >= 18, `v${process.versions.node} (need >= 18)`);
+
+  let writable = false;
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const probe = path.join(stateDir, `.write-test-${process.pid}`);
+    fs.writeFileSync(probe, "ok");
+    fs.unlinkSync(probe);
+    writable = true;
+  } catch {
+    writable = false;
+  }
+  add("stateDir", writable, writable ? stateDir : `${stateDir} is not writable`);
+
+  const stateFile = path.join(stateDir, "state.json");
+  if (fs.existsSync(stateFile)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      const okShape = !!raw && typeof raw === "object" && !Array.isArray(raw);
+      const sessions =
+        okShape && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)
+          ? Object.keys(raw.sessions).length
+          : null;
+      if (sessions === null) add("stateFile", false, `${stateFile} has an unexpected shape`);
+      else add("stateFile", true, `${stateFile} (${sessions} session(s))`);
+    } catch (e) {
+      add("stateFile", false, `${stateFile} is not valid JSON: ${e?.message || e}`);
+    }
+  } else {
+    add("stateFile", true, `${stateFile} not created yet (appears after the first OpenCode session)`);
+  }
+
+  const { port, displayHost } = await resolvePanelTarget(args);
+  const startPort = port === 0 ? 8790 : port;
+  let panel = null;
+  for (let i = 0; i <= 10; i++) {
+    const candidate = startPort + i;
+    if (candidate > 65535) break;
+    const info = await probePanel(displayHost, candidate);
+    if (info) {
+      panel = { url: urlFor(displayHost, candidate), port: candidate, version: info.version || "" };
+      break;
+    }
+  }
+
+  if (args.json) {
+    console.log(JSON.stringify({ ok: checks.every((c) => c.ok), checks, panel }, null, 2));
+  } else {
+    for (const c of checks) console.log(`${c.ok ? "OK  " : "FAIL"} ${c.name}: ${c.detail}`);
+    if (panel) console.log(`OK   panel: ${panel.url} (v${panel.version || "?"})`);
+    else console.log("INFO panel: not running (start it with `agent-pixel demo`, or load the OpenCode plugin)");
+  }
+  if (!checks.every((c) => c.ok)) process.exitCode = 1;
+}
+
+function cmdExport(args) {
+  const format = String(args.format || "json").toLowerCase();
+  if (format !== "json" && format !== "csv") {
+    console.error("agent-pixel: invalid --format (expected json or csv).");
+    process.exitCode = 2;
+    return;
+  }
+  const stateDir = resolveStateDir(args);
+  const store = new AgentPixelStore({ stateDir, persist: false });
+  store.load();
+  const snap = store.snapshot();
+  if (!snap.sessions.length) {
+    console.error("agent-pixel: no sessions in the saved state yet.");
+  }
+  let output;
+  if (format === "csv") {
+    output = sessionsToCsv(snap.sessions);
+  } else {
+    output =
+      JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          version: snap.version,
+          demo: !!snap.demo,
+          stats: snap.stats,
+          sessions: snap.sessions,
+        },
+        null,
+        2
+      ) + "\n";
+  }
+  if (args.out) {
+    try {
+      fs.writeFileSync(args.out, output, "utf8");
+    } catch (e) {
+      console.error(`agent-pixel: could not write ${args.out}: ${e?.message || e}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`Exported ${snap.sessions.length} session(s) as ${format.toUpperCase()} to ${args.out}`);
+  } else {
+    process.stdout.write(output);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
@@ -212,12 +361,16 @@ async function main() {
     console.log(VERSION);
     return;
   }
+  if (args.cmd === "doctor") {
+    await cmdDoctor(args);
+    return;
+  }
+  if (args.cmd === "export") {
+    cmdExport(args);
+    return;
+  }
 
-  const envPort = parsePort(process.env.AGENT_PIXEL_PORT);
-  const envHost = process.env.AGENT_PIXEL_HOST || "";
-  const port = args.portExplicit ? args.port : envPort !== null ? envPort : args.port;
-  const host = args.hostExplicit ? args.host : envHost || args.host;
-  const displayHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
+  const { port, host, displayHost } = await resolvePanelTarget(args);
 
   if (args.cmd === "open") {
     const startPort = port === 0 ? 8790 : port;
@@ -247,7 +400,7 @@ async function main() {
     return;
   }
 
-  const stateDir = args.stateDir || process.env.AGENT_PIXEL_STATE_DIR || path.join(os.homedir(), ".agent-pixel");
+  const stateDir = resolveStateDir(args);
 
   let store;
   let stopDemo = null;

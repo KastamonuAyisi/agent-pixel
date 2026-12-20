@@ -35,7 +35,69 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Resource-Policy": "same-origin",
+  "X-DNS-Prefetch-Control": "off",
+  "Permissions-Policy":
+    "camera=(), microphone=(), geolocation=(), usb=(), payment=(), magnetometer=(), gyroscope=(), accelerometer=()",
 };
+
+const MAX_SSE_CLIENTS = 32;
+const SSE_HEARTBEAT_MS = 20000;
+
+function csvCell(value) {
+  let s = String(value == null ? "" : value);
+  // Neutralise spreadsheet formula injection (=, +, -, @, tab, CR at cell start).
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  if (/[",\r\n]/.test(s)) s = `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+/** Serialise a snapshot's sessions to CSV (header + one row per session). */
+export function sessionsToCsv(sessions = []) {
+  const cols = [
+    "id",
+    "title",
+    "agent",
+    "model",
+    "state",
+    "outcome",
+    "parentID",
+    "subagent",
+    "toolCount",
+    "errors",
+    "tokensInput",
+    "tokensOutput",
+    "tokensTotal",
+    "cost",
+    "startedAt",
+    "updatedAt",
+    "directory",
+  ];
+  const lines = [cols.join(",")];
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    if (!s || typeof s !== "object") continue;
+    const row = {
+      id: s.id,
+      title: s.title,
+      agent: s.agent,
+      model: s.model,
+      state: s.state,
+      outcome: s.outcome,
+      parentID: s.parentID || "",
+      subagent: s.subagent ? "yes" : "no",
+      toolCount: s.toolCount || 0,
+      errors: s.errors || 0,
+      tokensInput: s.tokensInput || 0,
+      tokensOutput: s.tokensOutput || 0,
+      tokensTotal: s.tokensTotal || 0,
+      cost: s.cost || 0,
+      startedAt: s.startedAt || "",
+      updatedAt: s.updatedAt || "",
+      directory: s.directory || "",
+    };
+    lines.push(cols.map((c) => csvCell(row[c])).join(","));
+  }
+  return lines.join("\n") + "\n";
+}
 
 // The dashboard script lives inline in index.html, so instead of allowing all
 // inline scripts we allow only the exact hash(es) of the script block(s).
@@ -212,7 +274,37 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}), enfor
     ...SECURITY_HEADERS,
     "Content-Security-Policy": buildCsp(uiRoot),
   };
-  return (req, res) => {
+
+  // ── Server-Sent Events: notify connected dashboards when state changes ─────
+  const sseClients = new Set();
+  let broadcastTimer = null;
+  const heartbeat = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(": ping\n\n");
+      } catch {
+        // closed sockets are cleaned up by their close handler
+      }
+    }
+  }, SSE_HEARTBEAT_MS);
+  heartbeat.unref?.();
+  const broadcast = () => {
+    if (broadcastTimer || sseClients.size === 0) return;
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      const frame = `event: update\ndata: ${JSON.stringify({ time: Date.now() })}\n\n`;
+      for (const client of sseClients) {
+        try {
+          client.write(frame);
+        } catch {
+          // ignore broken pipes
+        }
+      }
+    }, 250);
+    broadcastTimer.unref?.();
+  };
+
+  const handler = (req, res) => {
     const j = (status, data, extraHeaders = {}) => json(req, res, status, data, extraHeaders, security);
     try {
       if (enforceHost && allowedHosts) {
@@ -229,17 +321,68 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}), enfor
             return;
           }
         }
+        // Modern browsers label cross-site subresource requests explicitly.
+        const fetchSite = req.headers["sec-fetch-site"];
+        if (fetchSite !== undefined && !["same-origin", "none"].includes(String(fetchSite).toLowerCase())) {
+          j(403, { error: "forbidden_fetch_site" });
+          return;
+        }
       }
       const method = req.method || "GET";
       if (method !== "GET" && method !== "HEAD") {
         j(405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
         return;
       }
+      let requestUrl = null;
+      try {
+        requestUrl = new URL(req.url || "/", "http://localhost");
+      } catch {
+        requestUrl = null;
+      }
       let pathname = "/";
       try {
-        pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname);
+        pathname = decodeURIComponent(requestUrl ? requestUrl.pathname : "/");
       } catch {
         pathname = "/";
+      }
+
+      if (pathname === "/api/events") {
+        if (method === "HEAD") {
+          res.writeHead(200, {
+            ...security,
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          j(503, { error: "too_many_streams" });
+          return;
+        }
+        res.writeHead(200, {
+          ...security,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders?.();
+        sseClients.add(res);
+        res.write("retry: 3000\n\n");
+        res.write(`event: update\ndata: ${JSON.stringify({ time: Date.now() })}\n\n`);
+        const unsubscribe = typeof store.subscribe === "function" ? store.subscribe(broadcast) : () => {};
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          sseClients.delete(res);
+          unsubscribe();
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        return;
       }
 
       if (pathname === "/api/state") {
@@ -254,12 +397,65 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}), enfor
         return;
       }
       if (pathname === "/api/health") {
-        j(200, { ok: true, version: store.snapshot().version, time: Date.now() });
+        const snap = store.snapshot();
+        j(200, {
+          ok: true,
+          version: snap.version,
+          time: Date.now(),
+          demo: !!snap.demo,
+          schema: 1,
+          uptimeSec: Math.round(process.uptime()),
+          sseClients: sseClients.size,
+        });
         return;
       }
       if (pathname === "/api/demo") {
         const snap = store.snapshot();
         j(200, { demo: !!snap.demo, version: snap.version });
+        return;
+      }
+      if (pathname === "/api/export") {
+        const format = String(requestUrl?.searchParams.get("format") || "json").toLowerCase();
+        const snap = store.snapshot();
+        const stamp = new Date().toISOString().replace(/\.\d+Z$/, "").replace(/[-:]/g, "").replace("T", "-");
+        if (format === "csv") {
+          send(
+            req,
+            res,
+            200,
+            sessionsToCsv(snap.sessions),
+            {
+              "Content-Type": "text/csv; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Content-Disposition": `attachment; filename="agent-pixel-sessions-${stamp}.csv"`,
+            },
+            security
+          );
+          return;
+        }
+        if (format === "json") {
+          const payload = {
+            exportedAt: new Date().toISOString(),
+            version: snap.version,
+            demo: !!snap.demo,
+            stats: snap.stats,
+            sessions: snap.sessions,
+          };
+          send(
+            req,
+            res,
+            200,
+            JSON.stringify(payload, null, 2),
+            {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Content-Disposition": `attachment; filename="agent-pixel-export-${stamp}.json"`,
+            },
+            security
+          );
+          return;
+        }
+        j(400, { error: "invalid_format" });
         return;
       }
 
@@ -299,6 +495,21 @@ export function createPanelHandler({ uiDir, store, extraMeta = () => ({}), enfor
       }
     }
   };
+
+  handler.shutdown = () => {
+    clearInterval(heartbeat);
+    if (broadcastTimer) clearTimeout(broadcastTimer);
+    broadcastTimer = null;
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+  };
+  return handler;
 }
 
 function listenOnce(server, host, port) {
@@ -327,8 +538,15 @@ export async function startPanel({
   log = () => {},
 }) {
   const loopbackOnly = isLoopbackHost(host);
-  const allowedHosts = loopbackOnly ? allowedLoopbackHosts(host, process.env.AGENT_PIXEL_ALLOWED_HOSTS || "") : null;
-  const handler = createPanelHandler({ uiDir, store, extraMeta, enforceHost: loopbackOnly, allowedHosts });
+  const extraHosts = String(process.env.AGENT_PIXEL_ALLOWED_HOSTS || "").trim();
+  if (!loopbackOnly && process.env.AGENT_PIXEL_ALLOW_REMOTE !== "1") {
+    throw new Error(
+      `refusing to bind non-loopback host "${host}": Agent Pixel has no authentication. ` +
+        "Set AGENT_PIXEL_ALLOW_REMOTE=1 (and ideally AGENT_PIXEL_ALLOWED_HOSTS=your.host) only on a trusted network or behind a reverse proxy."
+    );
+  }
+  const allowedHosts = allowedLoopbackHosts(host, extraHosts);
+  const handler = createPanelHandler({ uiDir, store, extraMeta, enforceHost: loopbackOnly || extraHosts !== "", allowedHosts });
   let lastErr = null;
   const basePort = Number(port);
   const attempts = basePort === 0 ? 0 : fallbackPorts;
@@ -353,6 +571,7 @@ export async function startPanel({
         close() {
           return new Promise((resolve) => {
             try {
+              handler.shutdown?.();
               server.close(() => resolve());
               server.closeAllConnections?.();
               setTimeout(resolve, 500).unref?.();
@@ -372,5 +591,6 @@ export async function startPanel({
       if (e && e.code !== "EADDRINUSE") break;
     }
   }
+  handler.shutdown?.();
   throw lastErr || new Error("panel could not bind");
 }

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { VERSION, AgentPixelStore } from "../src/core.js";
-import { startPanel } from "../src/server.js";
+import { sessionsToCsv, startPanel } from "../src/server.js";
 import { UI_DIR } from "../src/index.js";
 
 const execFileP = promisify(execFile);
@@ -48,6 +48,10 @@ test("panel serves the dashboard, API and hardened headers; rejects foreign host
   assert.equal(state.headers["x-content-type-options"], "nosniff");
   assert.equal(state.headers["x-frame-options"], "DENY");
   assert.equal(state.headers["cross-origin-resource-policy"], "same-origin");
+  assert.equal(state.headers["x-dns-prefetch-control"], "off");
+  assert.match(state.headers["permissions-policy"], /camera=\(\)/);
+  assert.match(state.headers["permissions-policy"], /microphone=\(\)/);
+  assert.match(state.headers["permissions-policy"], /geolocation=\(\)/);
   assert.match(state.headers["content-security-policy"], /object-src 'none'/);
   assert.match(state.headers["content-security-policy"], /frame-ancestors 'none'/);
   assert.match(state.headers["content-security-policy"], /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
@@ -60,7 +64,13 @@ test("panel serves the dashboard, API and hardened headers; rejects foreign host
   assert.ok(body.system && body.system.node);
 
   const health = await rawRequest(panel.port, "/api/health");
-  assert.equal(JSON.parse(health.body.toString("utf8")).ok, true);
+  const healthBody = JSON.parse(health.body.toString("utf8"));
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.version, VERSION);
+  assert.equal(healthBody.schema, 1);
+  assert.ok(Number.isFinite(healthBody.uptimeSec));
+  assert.equal(healthBody.sseClients, 0);
+  assert.equal(healthBody.demo, false);
 
   const demo = await rawRequest(panel.port, "/api/demo");
   assert.equal(JSON.parse(demo.body.toString("utf8")).demo, false);
@@ -108,6 +118,116 @@ test("panel serves the dashboard, API and hardened headers; rejects foreign host
 
   const localhostHost = await rawRequest(panel.port, "/api/state", { headers: { Host: `localhost:${panel.port}` } });
   assert.equal(localhostHost.status, 200);
+
+  // Cross-site browser subresource requests are rejected even without Origin.
+  const crossSite = await rawRequest(panel.port, "/api/state", { headers: { "Sec-Fetch-Site": "cross-site" } });
+  assert.equal(crossSite.status, 403);
+  assert.equal(JSON.parse(crossSite.body.toString("utf8")).error, "forbidden_fetch_site");
+  const sameSiteFetch = await rawRequest(panel.port, "/api/state", { headers: { "Sec-Fetch-Site": "same-origin" } });
+  assert.equal(sameSiteFetch.status, 200);
+  const typedUrl = await rawRequest(panel.port, "/api/state", { headers: { "Sec-Fetch-Site": "none" } });
+  assert.equal(typedUrl.status, 200);
+});
+
+test("export endpoint returns CSV and JSON with safe headers", async (t) => {
+  const store = newStore("export");
+  store.applyEvent({ type: "session.created", data: { sessionID: "ses_csv", title: "=HYPERLINK(\"http://evil\")", agent: "build" } });
+  store.recordToolBefore({ sessionID: "ses_csv", tool: "bash", input: { command: "echo hi" } });
+  const panel = await startPanel({ port: 0, uiDir: UI_DIR, store });
+  t.after(() => panel.close());
+
+  const csv = await rawRequest(panel.port, "/api/export?format=csv");
+  assert.equal(csv.status, 200);
+  assert.match(csv.headers["content-type"], /text\/csv/);
+  assert.match(csv.headers["content-disposition"], /attachment; filename="agent-pixel-sessions-.*\.csv"/);
+  assert.equal(csv.headers["cache-control"], "no-store");
+  const text = csv.body.toString("utf8");
+  assert.match(text, /^id,title,agent,model,state,/);
+  assert.match(text, /ses_csv/);
+  assert.ok(text.includes("'=HYPERLINK"), "formula-like cells must be neutralised for spreadsheets");
+
+  const json = await rawRequest(panel.port, "/api/export?format=json");
+  assert.equal(json.status, 200);
+  const data = JSON.parse(json.body.toString("utf8"));
+  assert.equal(data.version, VERSION);
+  assert.equal(data.sessions.length, 1);
+  assert.equal(data.sessions[0].id, "ses_csv");
+  assert.ok(data.exportedAt);
+
+  const bad = await rawRequest(panel.port, "/api/export?format=xml");
+  assert.equal(bad.status, 400);
+  assert.equal(JSON.parse(bad.body.toString("utf8")).error, "invalid_format");
+
+  // The pure helper is also used by the CLI and must stay deterministic.
+  assert.equal(sessionsToCsv([]).trim(), "id,title,agent,model,state,outcome,parentID,subagent,toolCount,errors,tokensInput,tokensOutput,tokensTotal,cost,startedAt,updatedAt,directory");
+  assert.match(sessionsToCsv([{ id: "x", title: 'a,b"c', agent: "a" }]), /"a,b""c"/);
+});
+
+test("SSE stream sends an initial update and broadcasts subsequent changes", async (t) => {
+  const store = newStore("sse");
+  const panel = await startPanel({ port: 0, uiDir: UI_DIR, store });
+  t.after(() => panel.close());
+
+  const req = http.request({ host: "127.0.0.1", port: panel.port, path: "/api/events", method: "GET", headers: { Accept: "text/event-stream" } });
+  req.end();
+  const res = await new Promise((resolve, reject) => {
+    req.on("response", resolve);
+    req.on("error", reject);
+  });
+  assert.equal(res.statusCode, 200);
+  assert.match(res.headers["content-type"], /text\/event-stream/);
+  assert.match(res.headers["cache-control"], /no-store/);
+  assert.match(res.headers["content-security-policy"], /default-src 'self'/);
+  let buffer = "";
+  res.setEncoding("utf8");
+  res.on("data", (chunk) => (buffer += chunk));
+  t.after(() => res.destroy());
+  const waitFor = async (needle, count = 1, ms = 4000) => {
+    const started = Date.now();
+    while ((buffer.match(new RegExp(needle, "g")) || []).length < count) {
+      if (Date.now() - started > ms) throw new Error(`timed out waiting for ${count} × ${needle}; got: ${buffer.slice(0, 300)}`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+  await waitFor("event: update");
+  assert.match(buffer, /retry: 3000/);
+
+  // A state change should trigger a broadcast (debounced ~250 ms).
+  store.applyEvent({ type: "session.created", data: { sessionID: "ses_sse", title: "Live", agent: "build" } });
+  await waitFor("event: update", 2);
+  const health = await rawRequest(panel.port, "/api/health");
+  assert.equal(JSON.parse(health.body.toString("utf8")).sseClients, 1);
+
+  const head = await rawRequest(panel.port, "/api/events", { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.match(head.headers["content-type"], /text\/event-stream/);
+  res.destroy();
+});
+
+test("non-loopback binds are refused unless AGENT_PIXEL_ALLOW_REMOTE=1", async (t) => {
+  const oldRemote = process.env.AGENT_PIXEL_ALLOW_REMOTE;
+  const oldHosts = process.env.AGENT_PIXEL_ALLOWED_HOSTS;
+  t.after(() => {
+    if (oldRemote === undefined) delete process.env.AGENT_PIXEL_ALLOW_REMOTE;
+    else process.env.AGENT_PIXEL_ALLOW_REMOTE = oldRemote;
+    if (oldHosts === undefined) delete process.env.AGENT_PIXEL_ALLOWED_HOSTS;
+    else process.env.AGENT_PIXEL_ALLOWED_HOSTS = oldHosts;
+  });
+  delete process.env.AGENT_PIXEL_ALLOW_REMOTE;
+  delete process.env.AGENT_PIXEL_ALLOWED_HOSTS;
+  await assert.rejects(
+    startPanel({ host: "0.0.0.0", port: 0, uiDir: UI_DIR, store: newStore("remote-deny") }),
+    /AGENT_PIXEL_ALLOW_REMOTE=1/
+  );
+
+  process.env.AGENT_PIXEL_ALLOW_REMOTE = "1";
+  process.env.AGENT_PIXEL_ALLOWED_HOSTS = "panel.test";
+  const panel = await startPanel({ host: "0.0.0.0", port: 0, uiDir: UI_DIR, store: newStore("remote-ok") });
+  t.after(() => panel.close());
+  const good = await rawRequest(panel.port, "/api/health", { headers: { Host: "panel.test:8790" } });
+  assert.equal(good.status, 200);
+  const bad = await rawRequest(panel.port, "/api/health", { headers: { Host: "evil.test" } });
+  assert.equal(bad.status, 403);
 });
 
 test("AGENT_PIXEL_ALLOWED_HOSTS permits extra reverse-proxy host names", async (t) => {
@@ -194,4 +314,59 @@ test("CLI: demo mode starts, serves state and exits cleanly", async (t) => {
   child.kill();
   await exited;
   assert.equal(fs.existsSync(path.join(cwd, ".agent-pixel")), false, "--no-persist/no-persist demo must not write state");
+});
+
+test("CLI: doctor checks node, state dir and state file; export writes CSV/JSON", async () => {
+  const dir = tmpDir("cli-state");
+  const store = new AgentPixelStore({ stateDir: dir, persist: true });
+  store.applyEvent({ type: "session.created", data: { sessionID: "ses_cli", title: "CLI export", agent: "build" } });
+  store.recordToolBefore({ sessionID: "ses_cli", tool: "read", input: { filePath: "README.md" } });
+  store.close();
+
+  const doc = await execFileP(process.execPath, [CLI, "doctor", "--json", "--state-dir", dir, "--port", "60140", "--host", "127.0.0.1"], { cwd: ROOT });
+  const report = JSON.parse(doc.stdout);
+  assert.equal(report.ok, true);
+  const byName = Object.fromEntries(report.checks.map((c) => [c.name, c]));
+  assert.equal(byName.node.ok, true);
+  assert.equal(byName.stateDir.ok, true);
+  assert.equal(byName.stateFile.ok, true);
+  assert.match(byName.stateFile.detail, /1 session/);
+
+  const docText = await execFileP(process.execPath, [CLI, "doctor", "--state-dir", dir, "--port", "60140"], { cwd: ROOT });
+  assert.match(docText.stdout, /OK {3}node:/);
+  assert.match(docText.stdout, /INFO panel:/);
+
+  const csvPath = path.join(dir, "out.csv");
+  const csvRun = await execFileP(process.execPath, [CLI, "export", "--state-dir", dir, "--format", "csv", "--out", csvPath], { cwd: ROOT });
+  assert.match(csvRun.stdout, /Exported 1 session\(s\) as CSV/);
+  const csv = fs.readFileSync(csvPath, "utf8");
+  assert.match(csv, /^id,title,agent,model,state,/);
+  assert.match(csv, /ses_cli/);
+
+  const jsonRun = await execFileP(process.execPath, [CLI, "export", "--state-dir", dir, "--format", "json"], { cwd: ROOT });
+  const exported = JSON.parse(jsonRun.stdout);
+  assert.equal(exported.sessions.length, 1);
+  assert.equal(exported.sessions[0].id, "ses_cli");
+  assert.equal(exported.version, VERSION);
+
+  await assert.rejects(execFileP(process.execPath, [CLI, "export", "--state-dir", dir, "--format", "xml"], { cwd: ROOT }), (e) => e.code === 2 && /invalid --format/.test(e.stderr));
+
+  // A corrupt state file is reported clearly and fails the doctor.
+  fs.writeFileSync(path.join(dir, "state.json"), "{not json", "utf8");
+  await assert.rejects(execFileP(process.execPath, [CLI, "doctor", "--json", "--state-dir", dir, "--port", "60140"], { cwd: ROOT }), (e) => {
+    assert.equal(e.code, 1);
+    const parsed = JSON.parse(e.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.checks.find((c) => c.name === "stateFile").ok, false);
+    return true;
+  });
+});
+
+test("CLI: refuses to bind a non-loopback host without explicit opt-in", async () => {
+  const env = { ...process.env, AGENT_PIXEL_NO_OPEN: "1" };
+  delete env.AGENT_PIXEL_ALLOW_REMOTE;
+  await assert.rejects(
+    execFileP(process.execPath, [CLI, "start", "--host", "0.0.0.0", "--port", "0", "--no-open", "--no-persist"], { cwd: ROOT, env }),
+    (e) => e.code === 1 && /AGENT_PIXEL_ALLOW_REMOTE=1/.test(e.stderr)
+  );
 });

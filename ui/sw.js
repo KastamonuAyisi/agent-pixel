@@ -1,5 +1,5 @@
 /* Agent Pixel service worker — app shell cached, live data always from network. */
-const CACHE = "agent-pixel-0.2.0";
+const CACHE = "agent-pixel-0.3.0";
 const STATIC = [
   "/",
   "/manifest.webmanifest",
@@ -54,13 +54,25 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-      if (res && res.ok) {
-        const copy = res.clone();
-        caches.open(CACHE).then((cache) => cache.put(req, copy));
-      }
-      return res;
-    }))
-  );
+  // Other same-origin assets (icons, manifest): stale-while-revalidate so a
+  // release updates the cached copy without ever blocking on the network.
+  const network = fetch(req).then((res) => {
+    if (res && res.ok) {
+      const copy = res.clone();
+      caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
+    }
+    return res;
+  });
+  event.waitUntil(network.catch(() => {}));
+  event.respondWith((async () => {
+    const hit = await caches.match(req);
+    if (hit) return hit;
+    try {
+      const res = await network;
+      if (res) return res;
+    } catch {
+      // fall through to the offline response
+    }
+    return new Response("", { status: 503 });
+  })());
 });

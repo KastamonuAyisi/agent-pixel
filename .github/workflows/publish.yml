@@ -1,0 +1,67 @@
+name: Publish to npm
+
+# Manual, opt-in release workflow using npm Trusted Publishing (OIDC).
+# It only works after the package owner configures the trusted publisher on
+# npmjs.com (package → Settings → Trusted publishing → GitHub Actions:
+# repository KastamonuAyisi/agent-pixel, workflow publish.yml, environment npm)
+# and creates the matching "npm" environment in this repository.
+# No npm token is stored in GitHub.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.3.0)"
+        required: true
+        type: string
+      confirm:
+        description: "Type publish to confirm"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish package
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check confirmation
+        if: inputs.confirm != 'publish'
+        run: |
+          echo "Confirmation missing: type 'publish' to run this workflow." >&2
+          exit 1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Verify tag matches package version
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const tag = process.env.TAG.replace(/^v/, "");
+            if (pkg.version !== tag) {
+              console.error(`package.json version ${pkg.version} does not match tag ${process.env.TAG}`);
+              process.exit(1);
+            }
+          '
+        env:
+          TAG: ${{ inputs.tag }}
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@latest
+          node -v
+          npm -v
+      - name: Checks and tests
+        run: |
+          npm run check
+          npm test
+      - name: Publish
+        run: npm publish --provenance --access public

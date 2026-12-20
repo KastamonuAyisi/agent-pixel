@@ -1,8 +1,13 @@
 # Agent Pixel
 
+[![CI](https://github.com/KastamonuAyisi/agent-pixel/actions/workflows/ci.yml/badge.svg)](https://github.com/KastamonuAyisi/agent-pixel/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/KastamonuAyisi/agent-pixel/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/KastamonuAyisi/agent-pixel/actions/workflows/github-code-scanning/codeql)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node.js ≥ 18](https://img.shields.io/badge/node-%E2%89%A518-3c873a.svg)](package.json)
+
 **A tiny pixel-art dashboard for your OpenCode agents.** Every session and subagent becomes a customizable retro character that shows what it is doing right now — idle, working, running a tool, waiting for permission, or failed — along with live tool calls, tokens, cost, system load and a scrolling event feed.
 
-No build step, no framework, no Python, no dependencies. Just Node.js ≥ 18. Current version: **0.2.0**.
+No build step, no framework, no Python, no dependencies. Just Node.js ≥ 18. Current version: **0.3.0**.
 
 ![Agent Pixel dashboard](docs/screenshot.png)
 
@@ -25,12 +30,14 @@ No build step, no framework, no Python, no dependencies. Just Node.js ≥ 18. Cu
 - **Tool tracking** — tool hooks give real tool names, inputs and durations (`read`, `edit`, `bash`, `grep`…), shown in the card bubble, the top-tools bar chart and the event feed. If hooks are unavailable, the plugin falls back to OpenCode's `session.tool.*` events automatically.
 - **Permission awareness** — `permission.asked` / `permission.replied` turn the character's state to `NEEDS INPUT` and show what is waiting.
 - **Event feed** — filterable timeline of tool calls, finished turns, errors and permission requests.
+- **Live stream + offline snapshot** — the dashboard listens to a Server-Sent Events stream (`/api/events`) and refreshes as soon as state changes, with a quiet polling fallback. If the panel server goes away, it keeps showing the last snapshot saved in your browser and reconnects automatically.
 - **System panel** — CPU, RAM, uptime, hostname, Node/OpenCode version and panel port, right on the dashboard.
-- **Read-only JSON API** — `GET /api/state` and `GET /api/health`, handy for scripts or extra widgets.
+- **Read-only JSON API + export** — `GET /api/state`, `/api/health`, `/api/demo`, `/api/events` (SSE) and `/api/export?format=json|csv` (download-friendly, spreadsheet formula injection neutralised). The CLI can export the saved state too: `agent-pixel export --format csv`.
+- **Diagnostics** — `agent-pixel doctor` checks Node version, state directory writability, state file shape and whether a panel is already running.
 - **PWA** — install it to your phone or desktop home screen (manifest + service worker + icons included). The shell loads offline and reconnects automatically.
 - **Bilingual UI** — Turkish or English, picked automatically from your browser language.
 - **Privacy-friendly** — the panel binds to `127.0.0.1` by default and stores only session metadata, tool names, short structural tool summaries, token counts and cost. Prompts, assistant messages and tool outputs are never stored.
-- **Safe defaults** — read-only API (`GET`/`HEAD` only), strict CSP and security headers, loopback `Host`/`Origin` validation (DNS-rebinding protection), hardened state loading and zero third-party dependencies. See [SECURITY.md](SECURITY.md).
+- **Safe defaults** — read-only API (`GET`/`HEAD` only), strict CSP and security headers (`Permissions-Policy`, `X-DNS-Prefetch-Control: off`, `Cache-Control: no-store` on API/SSE responses), loopback `Host`/`Origin`/`Sec-Fetch-Site` validation (DNS-rebinding protection), non-loopback binds refused unless you opt in with `AGENT_PIXEL_ALLOW_REMOTE=1`, hardened state loading and zero third-party dependencies. See [SECURITY.md](SECURITY.md).
 - **Light footprint** — the dashboard shows up to 9 character cards (busiest first); the session list underneath lists every tracked session.
 
 ## Try the demo (no OpenCode needed)
@@ -46,15 +53,24 @@ Then open <http://127.0.0.1:8790>. The demo runs a scripted crew so you can expl
 The standalone CLI can also start without demo data (it shows the last snapshot saved by the plugin):
 
 ```bash
-agent-pixel            # same as `agent-pixel start`
+agent-pixel            # same as `agent-pixel start` (also: `agent-pixel demo`)
 agent-pixel --demo
 agent-pixel --port 9000 --no-open
 agent-pixel --state-dir ./panel-state
 agent-pixel open       # find the running panel (even on a fallback port) and open it
+agent-pixel doctor     # check Node, state dir, state file and running panel (--json for scripts)
+agent-pixel export --format json     # print saved sessions as JSON (or --format csv --out sessions.csv)
 agent-pixel --help
 ```
 
 CLI flags override environment variables. Unknown flags or invalid values exit with code `2` and print the usage text.
+
+### Updating and uninstalling
+
+- **GitHub install (`opencode plugin add …`):** OpenCode pins the plugin reference you add; to move to a newer release run `opencode plugin update` (or remove and re-add it). If you added `#main` to the reference it tracks the default branch automatically.
+- **Local clone install:** `git pull` in your clone and restart OpenCode.
+- **Uninstall:** remove the plugin entry from `opencode.json` (or run `opencode plugin remove …` if your OpenCode build supports it), delete the cached folder under OpenCode's plugin directory if you used `plugin add`, and optionally delete `~/.agent-pixel/` to remove saved state. Browser-side customization lives in `localStorage` and is removed with site data.
+- **Standalone CLI only:** nothing is installed globally — clone or download, run with `node bin/agent-pixel.mjs`, and delete the folder when done.
 
 ## Use with OpenCode (plugin)
 
@@ -117,9 +133,22 @@ Set environment variables before starting OpenCode (or the CLI):
 | `AGENT_PIXEL_MAX_SESSIONS` | `40` | Maximum sessions kept in the snapshot (1–10000). |
 | `AGENT_PIXEL_MAX_EVENTS` | `140` | Maximum events kept in the feed (1–10000). |
 | `AGENT_PIXEL_ALLOWED_HOSTS` | — | Comma-separated extra `Host`/`Origin` host names allowed when bound to loopback (e.g. a local reverse proxy). |
+| `AGENT_PIXEL_ALLOW_REMOTE` | — | Set to `1` to allow binding a non-loopback `AGENT_PIXEL_HOST`. Without it the server refuses to start on a non-loopback address (no authentication exists). Combine with `AGENT_PIXEL_ALLOWED_HOSTS` behind a proxy. |
 | `AGENT_PIXEL_NO_OPEN` | — | Standalone CLI only: never open the browser automatically. |
 
-CLI flags: `-p, --port <n>`, `--host <addr>`, `--state-dir <dir>`, `--demo`, `--no-persist`, `--no-open`, `--open`, `-v, --version`, `-h, --help`. Set `--port 0` to let the OS pick a free port.
+CLI flags: `-p, --port <n>`, `--host <addr>`, `--state-dir <dir>`, `--format json|csv`, `--out <file>`, `--json`, `--demo`, `--no-persist`, `--no-open`, `--open`, `-v, --version`, `-h, --help`. Set `--port 0` to let the OS pick a free port.
+
+### API endpoints
+
+All endpoints are read-only and answer `GET`/`HEAD` (anything else returns `405`). API and SSE responses carry `Cache-Control: no-store`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/state` | Full snapshot: sessions, events, stats, system info. |
+| `GET /api/health` | `{ ok, version, time, demo, schema, uptimeSec, sseClients }`. |
+| `GET /api/demo` | `{ demo, version }`. |
+| `GET /api/events` | Server-Sent Events stream (`event: update` on changes, heartbeat comment every 20 s, `retry: 3000`; at most 32 concurrent clients). |
+| `GET /api/export?format=json` | Downloadable JSON export of sessions and stats (other format values return `400`). `format=csv` returns one row per session with formula-like cells prefixed with `'`. |
 
 ## Install as an app (PWA)
 
@@ -129,7 +158,9 @@ CLI flags: `-p, --port <n>`, `--host <addr>`, `--state-dir <dir>`, `--demo`, `--
 
 > The panel has **no built-in authentication** and the API is read-only (`GET`/`HEAD` only). Do not expose it directly to the internet. To reach it from another device, tunnel it (SSH port-forward, VPN, etc.) or put an authenticating reverse proxy in front — and add the proxy's host name to `AGENT_PIXEL_ALLOWED_HOSTS`.
 >
-> When bound to loopback (the default), requests with a non-loopback `Host` header or a cross-origin `Origin` header are rejected with `403`, which blocks DNS-rebinding attacks from other websites you have open. Security headers include a strict CSP, `X-Frame-Options: DENY`, `Cross-Origin-Resource-Policy: same-origin` and more. Full details: [SECURITY.md](SECURITY.md).
+> Binding a non-loopback `AGENT_PIXEL_HOST` (e.g. `0.0.0.0`) is refused unless you also set `AGENT_PIXEL_ALLOW_REMOTE=1`; when you do, requests are still checked against the allowed host list.
+>
+> When bound to loopback (the default), requests with a non-loopback `Host` header, a cross-origin `Origin` header or a `Sec-Fetch-Site: cross-site` label are rejected with `403`, which blocks DNS-rebinding and cross-site attacks from other websites you have open. Security headers include a strict CSP, `X-Frame-Options: DENY`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy` and more. Full details: [SECURITY.md](SECURITY.md).
 
 ## What gets tracked
 
@@ -145,27 +176,27 @@ Stored in `~/.agent-pixel/state.json` and exposed on `GET /api/state`:
 
 `state.json` is treated as untrusted on load: unknown fields are dropped, values are type-checked and clamped, `__proto__`/`constructor` keys are rejected, and anything that was active before a restart is reset to `idle`.
 
-The dashboard's own look-and-feel settings (display names, sprites, palettes) live only in your browser's `localStorage` (`agent-pixel.custom.v1`).
+The dashboard's own look-and-feel settings (display names, sprites, palettes) live only in your browser's `localStorage` (`agent-pixel.custom.v1`). The most recent snapshot (including session titles, tool hints and stats — the same data as `/api/state`) is also cached in `localStorage` (`agent-pixel.snapshot.v1`) purely so the page can show something while the server is unreachable; it is overwritten on every refresh and cleared with site data.
 
 ## How it works
 
 ```
 src/index.js    OpenCode V2 plugin: setup(ctx) starts the server, subscribes to events, hooks tools
 src/core.js     AgentPixelStore: event reducer + snapshot + atomic state persistence
-src/server.js   Zero-dependency node:http server: static UI, /api/state, /api/health, gzip, CSP
+src/server.js   Zero-dependency node:http server: static UI, /api/state, /api/health, /api/events (SSE), /api/export, gzip, CSP
 src/demo.js     Scripted demo crew for `agent-pixel demo`
 ui/index.html   Single-file dashboard + PWA (vanilla JS/CSS, pixel sprites drawn on 16×16 canvas)
 ui/sw.js        Service worker (app shell cached, live data always from network)
-bin/agent-pixel.mjs  Standalone CLI (`agent-pixel [start|demo|open|version]`)
+bin/agent-pixel.mjs  Standalone CLI (`agent-pixel [start|demo|open|doctor|export|version]`)
 test/           node:test suites for the store, plugin, HTTP server, CLI and UI/PWA assets
 scripts/        Icon generator (pure Python stdlib)
-.github/        CI workflow (Linux + Windows, Node 18/20/22)
+.github/        CI workflow (Linux + Windows, Node 18/20/22/24), Dependabot, issue/PR templates, CodeQL
 SECURITY.md     Security model and vulnerability reporting
 CONTRIBUTING.md Contribution guidelines
 CHANGELOG.md    Release notes
 ```
 
-The plugin exports a plain object `{ id, setup(ctx), server() }` — the shape OpenCode v2 expects (verified against OpenCode 2.6.6). `setup()` returns a cleanup function that closes the HTTP server, aborts the event stream, clears timers and flushes state.
+The plugin exports a plain object `{ id, setup(ctx) }` — the same shape `Plugin.define({ id, setup })` produces and the shape OpenCode v2 expects (verified against OpenCode 2.6.6). **OpenCode v2 only:** there is no V1 shim. `setup()` returns a cleanup function that closes the HTTP server, aborts the event stream, clears timers and flushes state.
 
 ### Development
 
@@ -176,7 +207,34 @@ npm run demo      # start the demo panel
 npm run icons     # regenerate PWA icons (python scripts/gen-icons.py)
 ```
 
-CI runs `npm run check` and `npm test` on Linux and Windows with Node 18, 20 and 22. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR and [CHANGELOG.md](CHANGELOG.md) for release notes.
+CI runs `npm run check`, `npm test` and `npm pack --dry-run` on Linux and Windows with Node 18, 20, 22 and 24; CodeQL, Dependabot and secret scanning run on GitHub. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR and [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## FAQ
+
+**Does it read my prompts or code?** No. Only session metadata, tool names, short structural tool hints (command/file path/pattern/url), token counts and cost are stored. See [What gets tracked](#what-gets-tracked).
+
+**Why does the install log show a different port than 8790?** Another OpenCode server already loaded the plugin, so the next free port (up to 10) was chosen. The log line and `agent-pixel open` / `agent-pixel doctor` show the actual URL.
+
+**Can I view it from my phone or another machine?** The panel has no authentication. Tunnel it (SSH, VPN, Tailscale) or put an authenticating proxy in front, and add that host name to `AGENT_PIXEL_ALLOWED_HOSTS`. If you bind a non-loopback host you must also set `AGENT_PIXEL_ALLOW_REMOTE=1`.
+
+**It is not on npm — can I still install it?** Yes: `opencode plugin add github:KastamonuAyisi/agent-pixel` or a local clone. npm publishing via Trusted Publishing is prepared in `.github/workflows/publish.yml` but requires the package owner to authorise the workflow on npmjs.com first.
+
+**Where is my state?** `~/.agent-pixel/state.json` (override with `AGENT_PIXEL_STATE_DIR`). Delete it to reset; `AGENT_PIXEL_PERSIST=0` disables disk access entirely. Character customization stays in your browser.
+
+**Does it work with OpenCode V1?** No — the plugin targets the OpenCode V2 plugin API only and is tested with OpenCode 2.6.6.
+
+## Privacy
+
+Agent Pixel makes **no network requests of its own**: there is no telemetry, no analytics, no update check and no CDN — the UI loads only from `127.0.0.1`. All data stays on your machine (state file, `localStorage`, and whatever tools you point at `/api/state` or `/api/export`).
+
+## Roadmap
+
+- npm release via Trusted Publishing (workflow ready, awaiting owner setup on npmjs.com).
+- Shareable pixel character presets and palette export/import.
+- Optional multi-machine view (one panel aggregating several local agents).
+- Native OpenCode V2 `Plugin.define` re-export once the SDK package is dependency-free or bundled intentionally.
+
+Small, focused PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Türkçe
 
@@ -187,7 +245,9 @@ CI runs `npm run check` and `npm test` on Linux and Windows with Node 18, 20 and
 - **Karakterleri özelleştir:** Kartlardaki ✎ düğmesiyle görünen adı, pixel stilini, paleti ve renkleri değiştir. Seçimler tarayıcıda oturum bazında saklanır.
 - **Telefona ekle:** PWA desteği vardır; Chrome/Edge'de "Uygulamayı yükle", Safari'de "Ana Ekrana Ekle".
 - **Gizlilik:** Pano varsayılan olarak yalnızca `127.0.0.1` adresini dinler; prompt, yanıt ve araç çıktısı saklanmaz. Yalnızca oturum üst verileri, araç adları, kısa araç özetleri, token ve maliyet `~/.agent-pixel/state.json` dosyasına yazılır.
-- **Yapılandırma:** `AGENT_PIXEL_PORT`, `AGENT_PIXEL_HOST`, `AGENT_PIXEL_STATE_DIR`, `AGENT_PIXEL_PERSIST=0` gibi ortam değişkenleri için üstteki tabloya bak.
+- **Canlı akış + çevrimdışı anlık görüntü:** Pano `/api/events` SSE akışıyla anında güncellenir; sunucuya ulaşılamazsa tarayıcıda saklanan son anlık görüntüyü gösterip otomatik yeniden bağlanır.
+- **Tanılama ve dışa aktarma:** `agent-pixel doctor` (Node, durum klasörü, durum dosyası, çalışan panel) ve `agent-pixel export --format json|csv` ya da `GET /api/export?format=csv`.
+- **Yapılandırma:** `AGENT_PIXEL_PORT`, `AGENT_PIXEL_HOST`, `AGENT_PIXEL_STATE_DIR`, `AGENT_PIXEL_PERSIST=0`, `AGENT_PIXEL_ALLOWED_HOSTS`, `AGENT_PIXEL_ALLOW_REMOTE=1` gibi ortam değişkenleri için üstteki tabloya bak. Yerel olmayan bir adrese bağlanmak `AGENT_PIXEL_ALLOW_REMOTE=1` olmadan reddedilir.
 
 ## Security & contributing
 

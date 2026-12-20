@@ -343,3 +343,20 @@ test("version constants stay in sync with package.json and the service worker", 
   const sw = fs.readFileSync(new URL("../ui/sw.js", import.meta.url), "utf8");
   assert.ok(sw.includes(`agent-pixel-${VERSION}`), "bump the SW cache name with every release");
 });
+
+test("subscribe notifies listeners on changes and stops after unsubscribe/close", () => {
+  const store = new AgentPixelStore({ stateDir: tmpDir("sub"), persist: false });
+  let calls = 0;
+  const off = store.subscribe(() => calls++);
+  store.applyEvent({ type: "session.created", data: { sessionID: "s1", title: "One", agent: "build" } });
+  assert.ok(calls >= 1, "creating a session should notify subscribers");
+  assert.doesNotThrow(() => store.subscribe(null));
+  off();
+  const afterOff = calls;
+  store.applyEvent({ type: "session.execution.started", data: { sessionID: "s1" } });
+  assert.equal(calls, afterOff, "unsubscribed listeners are not called");
+  store.close();
+  const before = calls;
+  store.applyEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+  assert.equal(calls, before, "a closed store must not notify");
+});
