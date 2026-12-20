@@ -1,0 +1,47 @@
+{
+  "name": "opencode-agent-pixel",
+  "version": "0.1.0",
+  "description": "Pixel-art dashboard that watches your OpenCode agents live: sessions, subagents, tool calls, tokens and cost as customizable retro characters.",
+  "type": "module",
+  "license": "MIT",
+  "author": "KastamonuAyisi",
+  "homepage": "https://github.com/KastamonuAyisi/agent-pixel#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KastamonuAyisi/agent-pixel.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KastamonuAyisi/agent-pixel/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "ai-agents",
+    "dashboard",
+    "observability",
+    "pixel-art",
+    "pwa"
+  ],
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "start": "node bin/agent-pixel.mjs",
+    "demo": "node bin/agent-pixel.mjs demo",
+    "test": "node --test",
+    "icons": "python scripts/gen-icons.py"
+  },
+  "bin": {
+    "agent-pixel": "./bin/agent-pixel.mjs"
+  },
+  "files": [
+    "src",
+    "ui",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
