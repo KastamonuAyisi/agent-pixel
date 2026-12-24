@@ -3,6 +3,7 @@
 // privacy-friendly snapshot (titles, tool names, token counts; no prompts/outputs).
 
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -249,13 +250,28 @@ export class AgentPixelStore {
   saveNow() {
     if (this._closed || !this.persist || !this._dirty) return;
     this._dirty = false;
+    let tmp;
+    let created = false;
     try {
-      fs.mkdirSync(this.stateDir, { recursive: true });
-      const tmp = `${this.stateFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state), "utf8");
+      fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+      tmp = `${this.stateFile}.${process.pid}.${randomUUID()}.tmp`;
+      // State contains local session metadata, including tool hints and paths.
+      // Use an exclusive fresh file so a stale temporary file cannot retain
+      // permissive permissions; rename also replaces older public-mode state.
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      created = true;
+      try {
+        fs.writeFileSync(fd, JSON.stringify(this.state), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, this.stateFile);
+      tmp = undefined;
     } catch {
       // Persistence is best-effort; the live panel keeps working in memory.
+      if (created && tmp) {
+        try { fs.unlinkSync(tmp); } catch { /* temporary file may not exist */ }
+      }
     }
   }
 
