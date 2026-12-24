@@ -370,3 +370,20 @@ test("CLI: refuses to bind a non-loopback host without explicit opt-in", async (
     (e) => e.code === 1 && /AGENT_PIXEL_ALLOW_REMOTE=1/.test(e.stderr)
   );
 });
+
+test("CLI doctor creates an owner-only state directory on POSIX", { skip: process.platform === "win32" }, async () => {
+  const root = tmpDir("doctor-mode");
+  const dir = path.join(root, "state");
+  try {
+    await execFileP(process.execPath, [CLI, "doctor", "--json", "--state-dir", dir, "--port", "60140"], { cwd: ROOT });
+    assert.equal(fs.statSync(dir).mode & 0o077, 0);
+    assert.deepEqual(fs.readdirSync(dir), [], "doctor must remove its probe");
+    const alias = path.join(root, "alias");
+    fs.symlinkSync(dir, alias, "dir");
+    await execFileP(process.execPath, [CLI, "doctor", "--json", "--state-dir", alias, "--port", "60140"], { cwd: ROOT });
+    assert.ok(fs.lstatSync(alias).isSymbolicLink());
+    assert.deepEqual(fs.readdirSync(dir), [], "doctor must respect the selected custom directory");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

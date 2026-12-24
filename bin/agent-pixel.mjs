@@ -3,6 +3,7 @@
 // snapshot OpenCode's plugin saved, or open the running panel in a browser.
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -248,10 +249,14 @@ async function cmdDoctor(args) {
 
   let writable = false;
   try {
-    fs.mkdirSync(stateDir, { recursive: true });
-    const probe = path.join(stateDir, `.write-test-${process.pid}`);
-    fs.writeFileSync(probe, "ok");
-    fs.unlinkSync(probe);
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const probe = path.join(stateDir, `.write-test-${process.pid}-${randomUUID()}`);
+    const fd = fs.openSync(probe, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, "ok", "utf8");
+    } finally {
+      try { fs.closeSync(fd); } finally { fs.unlinkSync(probe); }
+    }
     writable = true;
   } catch {
     writable = false;

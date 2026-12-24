@@ -360,3 +360,53 @@ test("subscribe notifies listeners on changes and stops after unsubscribe/close"
   store.applyEvent({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
   assert.equal(calls, before, "a closed store must not notify");
 });
+
+test("persisted session metadata is private on POSIX, including replacement", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pixel-mode-"));
+  const dir = path.join(root, "state");
+  const oldMask = process.umask(0o022);
+  try {
+    let store = new AgentPixelStore({ stateDir: dir });
+    store.applyEvent({ type: "session.created", data: { sessionID: "synthetic", title: "Private synthetic title" } });
+    store.close();
+    const file = path.join(dir, "state.json");
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    fs.chmodSync(file, 0o644);
+    // An explicitly supplied existing directory must not be silently chmodded.
+    fs.chmodSync(dir, 0o755);
+    store = new AgentPixelStore({ stateDir: dir });
+    store.close();
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o755);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).sessions.synthetic.title, "Private synthetic title");
+  } finally {
+    process.umask(oldMask);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("custom state directory symlink remains intact; state file symlink is replaced, not written through", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-pixel-link-"));
+  const dir = path.join(root, "custom");
+  const alias = path.join(root, "alias");
+  const target = path.join(root, "untouched.json");
+  try {
+    fs.mkdirSync(dir);
+    fs.symlinkSync(dir, alias, "dir");
+    const original = '{"sessions":{}}';
+    fs.writeFileSync(target, original, "utf8");
+    fs.symlinkSync(target, path.join(dir, "state.json"));
+    const store = new AgentPixelStore({ stateDir: alias });
+    store.applyEvent({ type: "session.created", data: { sessionID: "example", title: "Local metadata only" } });
+    store.close();
+    assert.ok(fs.lstatSync(alias).isSymbolicLink());
+    assert.ok(fs.lstatSync(path.join(dir, "state.json")).isFile());
+    assert.equal(fs.statSync(path.join(dir, "state.json")).mode & 0o077, 0);
+    assert.equal(fs.readFileSync(target, "utf8"), original);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).sessions.example.title, "Local metadata only");
+    assert.deepEqual(fs.readdirSync(dir), ["state.json"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
