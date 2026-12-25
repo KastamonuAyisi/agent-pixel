@@ -337,7 +337,9 @@ function cmdExport(args) {
   }
   if (args.out) {
     try {
-      fs.writeFileSync(args.out, output, "utf8");
+      // Exported session metadata is private by default. The mode applies
+      // only when creating a new file, not to an existing chosen destination.
+      fs.writeFileSync(args.out, output, { encoding: "utf8", mode: 0o600 });
     } catch (e) {
       console.error(`agent-pixel: could not write ${args.out}: ${e?.message || e}`);
       process.exitCode = 1;
