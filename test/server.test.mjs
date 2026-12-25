@@ -362,6 +362,44 @@ test("CLI: doctor checks node, state dir and state file; export writes CSV/JSON"
   });
 });
 
+test("CLI creates fresh JSON and CSV exports with owner-only permissions on POSIX", { skip: process.platform === "win32" }, async () => {
+  const root = tmpDir("export-mode");
+  const oldMask = process.umask(0o022);
+  try {
+    const dir = path.join(root, "state");
+    const marker = "SYNTHETIC_PRIVATE_SESSION_TITLE";
+    const store = new AgentPixelStore({ stateDir: dir, persist: true });
+    store.applyEvent({ type: "session.created", data: { sessionID: "ses_export_mode", title: marker, agent: "build" } });
+    store.close();
+    assert.equal(fs.statSync(path.join(dir, "state.json")).mode & 0o777, 0o600);
+
+    for (const format of ["json", "csv"]) {
+      const output = path.join(root, `export.${format}`);
+      const args = [CLI, "export", "--state-dir", dir, "--format", format, "--out", output];
+      const result = await execFileP(process.execPath, args, { cwd: ROOT });
+      assert.match(result.stdout, /Exported 1 session/);
+      assert.match(fs.readFileSync(output, "utf8"), new RegExp(marker));
+      assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+      const stdout = await execFileP(process.execPath, args.slice(0, -2), { cwd: ROOT });
+      const saved = fs.readFileSync(output, "utf8");
+      if (format === "json") {
+        assert.deepEqual(JSON.parse(saved).sessions, JSON.parse(stdout.stdout).sessions);
+      } else {
+        assert.equal(saved, stdout.stdout);
+      }
+
+      // An existing explicitly selected export keeps its configured mode.
+      fs.chmodSync(output, 0o640);
+      await execFileP(process.execPath, args, { cwd: ROOT });
+      assert.match(fs.readFileSync(output, "utf8"), new RegExp(marker));
+      assert.equal(fs.statSync(output).mode & 0o777, 0o640);
+    }
+  } finally {
+    process.umask(oldMask);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("CLI: refuses to bind a non-loopback host without explicit opt-in", async () => {
   const env = { ...process.env, AGENT_PIXEL_NO_OPEN: "1" };
   delete env.AGENT_PIXEL_ALLOW_REMOTE;

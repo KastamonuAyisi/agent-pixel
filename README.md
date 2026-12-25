@@ -227,6 +227,8 @@ CI runs `npm run check`, `npm test` and `npm pack --dry-run` on Linux and Window
 
 Agent Pixel makes **no network requests of its own**: there is no telemetry, no analytics, no update check and no CDN — the UI loads only from `127.0.0.1`. All data stays on your machine (state file, `localStorage`, and whatever tools you point at `/api/state` or `/api/export`).
 
+New files created by `agent-pixel export --out` use owner-only permissions (0600 on POSIX, or stricter under the current umask). Overwriting an existing destination does not change its permissions; choose a private output path and verify its permissions before sharing. Stdout redirection and browser downloads use your shell/browser defaults, and Windows access depends on filesystem ACLs.
+
 ## Roadmap
 
 - npm release via Trusted Publishing (workflow ready, awaiting owner setup on npmjs.com).
